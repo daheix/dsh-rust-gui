@@ -170,6 +170,86 @@ impl DshGatewayClient {
         })).await
     }
 
+    /// goals 家族（扁平 descriptor：agentId 为主键）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn goals_edit(&self, agent_id: &str, objective: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.edit", serde_json::json!({ "agentId": agent_id, "objective": objective })).await
+    }
+
+    /// goals/pause。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn goals_pause(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.pause", serde_json::json!({ "agentId": agent_id })).await
+    }
+
+    /// goals/resume。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn goals_resume(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.resume", serde_json::json!({ "agentId": agent_id })).await
+    }
+
+    /// goals/clear。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn goals_clear(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.clear", serde_json::json!({ "agentId": agent_id })).await
+    }
+
+    /// session/fork（派生子会话）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_fork(&self, session_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("session.fork", serde_json::json!({ "sessionId": session_id })).await
+    }
+
+    /// session/rename。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_rename(&self, session_id: &str, title: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("session.rename", serde_json::json!({ "sessionId": session_id, "title": title })).await
+    }
+
+    /// session/search。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_search(&self, query: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("session.search", serde_json::json!({ "query": query })).await
+    }
+
+    /// workspace/list。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn workspace_list(&self) -> Result<serde_json::Value, ClientError> {
+        self.call("workspace.list", serde_json::json!({})).await
+    }
+
+    /// skills/list。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn skills_list(&self) -> Result<serde_json::Value, ClientError> {
+        self.call("skills.list", serde_json::json!({})).await
+    }
+
+    /// job/list。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn job_list(&self) -> Result<serde_json::Value, ClientError> {
+        self.call("job/list", serde_json::json!({})).await
+    }
+
     /// goals/get（当前会话 goal；扁平 descriptor）。
     ///
     /// # Errors

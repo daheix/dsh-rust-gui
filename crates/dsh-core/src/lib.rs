@@ -173,6 +173,20 @@ impl Folder {
         self.view.running = true;
     }
 
+    /// 应用一页 session/events 分页响应（web 端 history 轮询兜底同构）。
+    pub fn apply_page(&mut self, page: &Value) {
+        for record in page.get("records").and_then(Value::as_array).unwrap_or(&vec![]) {
+            if let Some(event) = record.get("event") {
+                self.apply_event(event);
+            }
+        }
+        if let Some(cursor) = page.get("cursor").and_then(Value::as_i64) {
+            if cursor > self.view.cursor {
+                self.view.cursor = cursor;
+            }
+        }
+    }
+
     /// 应用一个 0.3 follow 流 value 帧（snapshot/assistant-stream/event…）。
     pub fn apply_frame(&mut self, value: &Value) {
         let vtype = value.get("type").and_then(Value::as_str).unwrap_or("");
@@ -292,5 +306,40 @@ mod tests {
         f.apply_event(&json!({"type":"request/context","seq":2,"data":{"contextWindow":1000000}}));
         assert_eq!(f.view().model.as_deref(), Some("glm-5"));
         assert_eq!(f.view().context_window, Some(1000000));
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// apply_page：0.3 session/events 分页响应 → 逐事件折叠（web 端轮询兜底同构）。
+    #[test]
+    fn apply_page_folds_records() {
+        let mut f = Folder::new();
+        let page = json!({
+            "records": [
+                {"type": "event", "event": {"type": "user/message", "seq": 5, "data": {"message": {"content": [{"type": "text", "text": "q"}]}}}},
+                {"type": "event", "event": {"type": "assistant/message", "seq": 6, "data": {"message": {"content": [{"type": "text", "text": "a"}]}}}},
+                {"type": "event", "event": {"type": "turn/end", "seq": 7}}
+            ],
+            "cursor": 7,
+            "hasMore": false
+        });
+        f.apply_page(&page);
+        let v = f.view();
+        assert_eq!(v.messages.len(), 2);
+        assert_eq!(v.messages[0].text, "q");
+        assert_eq!(v.messages[1].text, "a");
+        assert_eq!(v.cursor, 7);
+        assert!(!v.running);
+    }
+
+    #[test]
+    fn apply_page_empty_is_noop() {
+        let mut f = Folder::new();
+        f.apply_page(&json!({"records": [], "cursor": 0}));
+        assert_eq!(f.view().messages.len(), 0);
     }
 }

@@ -105,7 +105,19 @@ pub fn method_spec(method: &str) -> Option<(&'static str, ArgsShape)> {
         "session.cancel" => ("session/cancel", ArgsShape::Request),
         "session.events" => ("session/events", ArgsShape::Request),
         "session.follow" => ("session/follow", ArgsShape::Request),
+        "session.fork" => ("session/fork", ArgsShape::Request),
+        "session.rename" => ("session/rename", ArgsShape::Request),
+        "session.search" => ("session/search", ArgsShape::Request),
+        "session.selectModel" => ("session/selectModel", ArgsShape::Request),
+        "session.page" => ("session/page", ArgsShape::Request),
         "goals.get" => ("goals/get", ArgsShape::Flat),
+        "goals.edit" => ("goals/edit", ArgsShape::Flat),
+        "goals.pause" => ("goals/pause", ArgsShape::Flat),
+        "goals.resume" => ("goals/resume", ArgsShape::Flat),
+        "goals.clear" => ("goals/clear", ArgsShape::Flat),
+        "workspace.list" => ("workspace/list", ArgsShape::UnderscoreRequest),
+        "skills.list" => ("skills/list", ArgsShape::UnderscoreRequest),
+        "job.list" => ("job/list", ArgsShape::UnderscoreRequest),
         _ => return None,
     })
 }
@@ -191,6 +203,36 @@ mod tests {
                 assert_eq!(value["type"], "snapshot");
             }
             other => panic!("wrong frame: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+
+    #[test]
+    fn goals_flat_family() {
+        for m in ["goals.get", "goals.edit", "goals.pause", "goals.resume", "goals.clear"] {
+            let (ep, shape) = method_spec(m).unwrap_or_else(|| panic!("{m}"));
+            assert!(ep.starts_with("goals/"));
+            assert_eq!(shape, ArgsShape::Flat, "{m} 应为扁平型");
+        }
+    }
+
+    #[test]
+    fn session_request_family() {
+        for m in ["session.create", "session.prompt", "session.cancel", "session.fork", "session.rename", "session.search"] {
+            let (_, shape) = method_spec(m).unwrap_or_else(|| panic!("{m}"));
+            assert_eq!(shape, ArgsShape::Request, "{m} 应为包裹型");
+        }
+    }
+
+    #[test]
+    fn underscore_family() {
+        for m in ["session.list", "workspace.list", "skills.list", "job.list"] {
+            let (_, shape) = method_spec(m).unwrap_or_else(|| panic!("{m}"));
+            assert_eq!(shape, ArgsShape::UnderscoreRequest, "{m} 应为下划线型");
         }
     }
 }

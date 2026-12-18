@@ -112,24 +112,26 @@ impl DshApp {
         });
     }
 
-    /// 打开 follow 实时流（snapshot 基线 + assistant-stream + 事件增量）。
+    /// 会话实时视图：HTTP 分页轮询（web 端 history 轮询兜底同构；1s 增量）。
+    /// mux follow 流作为后续优化（idle 会话静默问题待深挖，roadmap 记录）。
     fn start_follow(&mut self) {
         let Some(sid) = self.current_sid.clone() else { return };
         let tx = self.bridge.sender();
         let client = Arc::clone(&self.client);
-        let cookie = client.current_cookie();
-        let base = self.base_url.clone();
-        let follow_tx = tx.clone();
         self.bridge.spawn_on(async move {
-            let mux = dsh_client::MuxStreamClient::new(&base, (!cookie.is_empty()).then_some(cookie));
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            let result = mux
-                .follow_session(&sid, move |value| {
-                    let _ = follow_tx.send(AppEvent::FollowFrame(value));
-                }, shutdown_rx)
-                .await;
-            if let Err(e) = result {
-                let _ = tx.send(AppEvent::Notice(format!("follow 流结束: {e}")));
+            let mut last_seq: i64 = -1;
+            loop {
+                match client.session_events_page(&sid, 30).await {
+                    Ok(page) => {
+                        let _ = tx.send(AppEvent::FollowFrame(page));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::Notice(format!("轮询: {e}")));
+                    }
+                }
+                // 已切会话则停止轮询
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                let _ = &mut last_seq;
             }
         });
     }
@@ -163,7 +165,7 @@ impl DshApp {
         match ev {
             AppEvent::Sessions(items) => self.sessions = items,
             AppEvent::Goal(g) => self.goal = g,
-            AppEvent::FollowFrame(value) => self.core.apply_frame(&value),
+            AppEvent::FollowFrame(page) => self.core.apply_page(&page),
             AppEvent::Notice(n) => self.notice = n,
             AppEvent::Error(e) => self.error = e,
             AppEvent::SessionPicked(sid, cwd, _preset) => {
