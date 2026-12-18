@@ -217,6 +217,8 @@ impl DshApp {
             return;
         };
         self.goal_action_busy = true;
+        let goal_ref_id = self.goal.as_ref().and_then(|g| g.goal_id.clone()).unwrap_or_default();
+        let goal_rev = self.goal.as_ref().and_then(|g| g.revision).unwrap_or(0);
         let tx = self.bridge.sender();
         let client = Arc::clone(&self.client);
         let action = action.to_string();
