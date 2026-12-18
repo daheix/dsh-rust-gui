@@ -21,6 +21,8 @@ pub enum AppEvent {
     Error(String),
     /// 已选定当前会话（sid, cwd, agentPreset）
     SessionPicked(String, Option<String>, Option<String>),
+    /// goal 操作完成通知
+    GoalActionDone(String),
 }
 
 #[derive(Debug, Clone)]

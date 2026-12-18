@@ -52,6 +52,8 @@ struct DshApp {
     bootstrap_done: bool,
     /// 当前会话 cwd（发消息/新建时用）
     current_cwd: Option<String>,
+    /// goal 操作进行中（防重复点击）
+    goal_action_busy: bool,
 }
 
 impl Default for DshApp {
@@ -71,6 +73,7 @@ impl Default for DshApp {
             notice: String::new(),
             error: String::new(),
             bootstrap_done: false,
+            goal_action_busy: false,
         }
     }
 }
@@ -183,6 +186,11 @@ impl DshApp {
             AppEvent::Goal(g) => self.goal = g,
             AppEvent::FollowFrame(page) => self.core.apply_page(&page),
             AppEvent::Notice(n) => self.notice = n,
+            AppEvent::GoalActionDone(msg) => {
+                self.notice = msg;
+                self.goal_action_busy = false;
+                self.refresh_goal();
+            }
             AppEvent::Error(e) => self.error = e,
             AppEvent::SessionPicked(sid, cwd, _preset) => {
                 self.current_sid = Some(sid.clone());
@@ -192,6 +200,36 @@ impl DshApp {
                 self.start_follow();
             }
         }
+    }
+
+    /// goal 操作（pause/resume/clear）。
+    fn goal_action(&mut self, action: &str) {
+        let Some(sid) = self.current_sid.clone() else {
+            self.notice = "无当前会话".into();
+            return;
+        };
+        if self.goal_action_busy {
+            return;
+        }
+        self.goal_action_busy = true;
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let action = action.to_string();
+        let sid = sid.clone();
+        self.notice = format!("goal {action} 执行中…");
+        self.bridge.spawn_on(async move {
+            let result = match action.as_str() {
+                "pause" => client.goals_pause(&sid).await,
+                "resume" => client.goals_resume(&sid).await,
+                "clear" => client.goals_clear(&sid).await,
+                _ => Ok(serde_json::Value::Null),
+            };
+            let msg = match result {
+                Ok(v) => format!("goal {action} 完成: {}", serde_json::to_string(&v).unwrap_or_default().chars().take(60).collect::<String>()),
+                Err(e) => format!("goal {action} 失败: {e}"),
+            };
+            let _ = tx.send(AppEvent::GoalActionDone(msg));
+        });
     }
 
     /// 切换会话（左栏点击/快捷选择）。
