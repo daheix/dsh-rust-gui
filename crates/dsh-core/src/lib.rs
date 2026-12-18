@@ -64,10 +64,15 @@ impl Folder {
 
     /// 应用一个 0.3 会话事件（来自 session/events 分页或 follow 流增量）。
     pub fn apply_event(&mut self, event: &Value) {
-        let etype = event.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        let seq = event.get("seq").and_then(Value::as_i64).unwrap_or_else(|| {
-            self.view.cursor
-        });
+        let etype = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let seq = event
+            .get("seq")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| self.view.cursor);
         if seq > self.view.cursor {
             self.view.cursor = seq;
         }
@@ -94,7 +99,12 @@ impl Folder {
                 }
             }
             "user/message" | "assistant/message" => {
-                let role = if etype == "user/message" { "user" } else { "assistant" }.to_string();
+                let role = if etype == "user/message" {
+                    "user"
+                } else {
+                    "assistant"
+                }
+                .to_string();
                 let text = extract_text(&data);
                 self.push_message(MessageView {
                     seq,
@@ -126,7 +136,13 @@ impl Folder {
             "tool/result" => {
                 // 结果归属最近一条 tool/call（同 seq 邻域）
                 let result_text = extract_text(&data);
-                if let Some(last) = self.view.messages.iter_mut().rev().find(|m| m.role == "tool") {
+                if let Some(last) = self
+                    .view
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.role == "tool")
+                {
                     last.tool_result = Some(result_text);
                 }
             }
@@ -142,27 +158,54 @@ impl Folder {
             Some(v) if v.is_object() => v.clone(),
             _ => chunk.clone(),
         };
-        let ctype = inner.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+        let ctype = inner
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let index = inner.get("index").and_then(Value::as_i64).unwrap_or(0);
         match ctype.as_str() {
             "block-start" => {
-                let block_type = chunk.get("blockType").and_then(Value::as_str).unwrap_or("text").to_string();
-                self.draft_blocks.insert(index, serde_json::json!({ "type": block_type, "text": "" }));
+                let block_type = chunk
+                    .get("blockType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text")
+                    .to_string();
+                self.draft_blocks
+                    .insert(index, serde_json::json!({ "type": block_type, "text": "" }));
             }
             "text-delta" | "reasoning-delta" => {
-                let delta = inner.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-                let entry = self.draft_blocks.entry(index).or_insert_with(|| serde_json::json!({ "type": "text", "text": "" }));
-                let cur = entry.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                let delta = inner
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let entry = self
+                    .draft_blocks
+                    .entry(index)
+                    .or_insert_with(|| serde_json::json!({ "type": "text", "text": "" }));
+                let cur = entry
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 entry["text"] = serde_json::Value::String(cur + &delta);
             }
             "block-end" => {}
             "tool-call-delta" => {
-                let entry = self.draft_blocks.entry(index).or_insert_with(|| serde_json::json!({ "type": "tool-call", "text": "" }));
+                let entry = self
+                    .draft_blocks
+                    .entry(index)
+                    .or_insert_with(|| serde_json::json!({ "type": "tool-call", "text": "" }));
                 if let Some(name) = inner.get("name").and_then(Value::as_str) {
                     entry["name"] = serde_json::Value::String(name.to_string());
                 }
                 if let Some(args_delta) = inner.get("argumentsDelta").and_then(Value::as_str) {
-                    let cur = entry.get("arguments").and_then(Value::as_str).unwrap_or("").to_string();
+                    let cur = entry
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     entry["arguments"] = serde_json::Value::String(cur + args_delta);
                 }
             }
@@ -175,7 +218,11 @@ impl Folder {
 
     /// 应用一页 session/events 分页响应（web 端 history 轮询兜底同构）。
     pub fn apply_page(&mut self, page: &Value) {
-        for record in page.get("records").and_then(Value::as_array).unwrap_or(&vec![]) {
+        for record in page
+            .get("records")
+            .and_then(Value::as_array)
+            .unwrap_or(&vec![])
+        {
             if let Some(event) = record.get("event") {
                 self.apply_event(event);
             }
@@ -192,7 +239,11 @@ impl Folder {
         let vtype = value.get("type").and_then(Value::as_str).unwrap_or("");
         match vtype {
             "snapshot" => {
-                for record in value.get("records").and_then(Value::as_array).unwrap_or(&vec![]) {
+                for record in value
+                    .get("records")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&vec![])
+                {
                     if let Some(event) = record.get("event") {
                         self.apply_event(event);
                     }
@@ -238,7 +289,9 @@ impl Folder {
 /// 从消息 data 提取纯文本（content[].type=="text" 拼接；弱化注入上下文）。
 #[must_use]
 fn extract_text(data: &Value) -> String {
-    let content = data.pointer("/message/content").or_else(|| data.get("content"));
+    let content = data
+        .pointer("/message/content")
+        .or_else(|| data.get("content"));
     match content {
         Some(Value::Array(arr)) => arr
             .iter()
@@ -274,9 +327,13 @@ mod tests {
     fn streaming_chunks_accumulate_into_draft() {
         let mut f = Folder::new();
         f.apply_chunk(&json!({"type":"block-start","index":0,"blockType":"text"}));
-        f.apply_chunk(&json!({"type":"chunk","index":0,"chunk":{"type":"text-delta","text":"流式"}}));
+        f.apply_chunk(
+            &json!({"type":"chunk","index":0,"chunk":{"type":"text-delta","text":"流式"}}),
+        );
         assert_eq!(f.draft_text(), "流式");
-        f.apply_chunk(&json!({"type":"chunk","index":0,"chunk":{"type":"text-delta","text":"回复"}}));
+        f.apply_chunk(
+            &json!({"type":"chunk","index":0,"chunk":{"type":"text-delta","text":"回复"}}),
+        );
         assert_eq!(f.draft_text(), "流式回复");
     }
 
@@ -286,7 +343,11 @@ mod tests {
         for i in 0..(MAX_FOLDED_MESSAGES + 100) {
             f.apply_event(&json!({"type":"user/message","seq":i,"data":{"message":{"content":[{"type":"text","text":i.to_string()}]}}}));
         }
-        assert_eq!(f.view().messages.len(), MAX_FOLDED_MESSAGES, "超限应裁剪最旧");
+        assert_eq!(
+            f.view().messages.len(),
+            MAX_FOLDED_MESSAGES,
+            "超限应裁剪最旧"
+        );
     }
 
     #[test]
@@ -302,7 +363,9 @@ mod tests {
     #[test]
     fn model_and_context_from_header_events() {
         let mut f = Folder::new();
-        f.apply_event(&json!({"type":"request/header","seq":1,"data":{"message":{"model":{"id":"glm-5"}}}}));
+        f.apply_event(
+            &json!({"type":"request/header","seq":1,"data":{"message":{"model":{"id":"glm-5"}}}}),
+        );
         f.apply_event(&json!({"type":"request/context","seq":2,"data":{"contextWindow":1000000}}));
         assert_eq!(f.view().model.as_deref(), Some("glm-5"));
         assert_eq!(f.view().context_window, Some(1000000));

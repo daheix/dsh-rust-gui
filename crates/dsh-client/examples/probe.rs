@@ -9,11 +9,23 @@ async fn main() {
     c.bootstrap().await.expect("bootstrap");
     for i in 0..5 {
         match c.session_list().await {
-            Ok(v) => { println!("{i} → OK items={}", v.get("items").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0)); return; }
+            Ok(v) => {
+                println!(
+                    "{i} → OK items={}",
+                    v.get("items")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0)
+                );
+                return;
+            }
             Err(e) => {
                 println!("{i} → ERR {e}");
                 let mut src: Option<&(dyn Error + 'static)> = e.source();
-                while let Some(s) = src { println!("   src: {s}"); src = s.source(); }
+                while let Some(s) = src {
+                    println!("   src: {s}");
+                    src = s.source();
+                }
             }
         }
     }

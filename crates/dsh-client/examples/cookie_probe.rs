@@ -7,7 +7,13 @@ async fn main() {
     c.bootstrap().await.expect("bootstrap");
     println!("cookie = [{}]", c.current_cookie());
     match c.session_list().await {
-        Ok(v) => println!("list ok, items={}", v.get("items").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0)),
+        Ok(v) => println!(
+            "list ok, items={}",
+            v.get("items")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        ),
         Err(e) => println!("list ERR: {e}"),
     }
 }

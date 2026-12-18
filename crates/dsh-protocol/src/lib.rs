@@ -79,8 +79,14 @@ pub enum MuxServerFrame {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MuxClientFrame {
-    Open { stream_id: String, endpoint: String, payload: RequestPayload },
-    Cancel { stream_id: String },
+    Open {
+        stream_id: String,
+        endpoint: String,
+        payload: RequestPayload,
+    },
+    Cancel {
+        stream_id: String,
+    },
 }
 
 /// 已实测的 0.3 方法 descriptor 形态。
@@ -124,7 +130,11 @@ pub fn method_spec(method: &str) -> Option<(&'static str, ArgsShape)> {
 
 /// 构造 ClientRequest（按方法表自动包 args）。
 #[must_use]
-pub fn client_request(rpc_id: &str, method: &str, business: serde_json::Value) -> Option<ClientRequest> {
+pub fn client_request(
+    rpc_id: &str,
+    method: &str,
+    business: serde_json::Value,
+) -> Option<ClientRequest> {
     let (endpoint, shape) = method_spec(method)?;
     let args = match shape {
         ArgsShape::Request => serde_json::json!({ "request": business }),
@@ -160,8 +170,8 @@ mod tests {
 
     #[test]
     fn client_request_session_create_wraps_request_field() {
-        let req = client_request("rpc-1", "session.create", json!({"cwd": "/x"}))
-            .expect("known method");
+        let req =
+            client_request("rpc-1", "session.create", json!({"cwd": "/x"})).expect("known method");
         assert_eq!(req.method, "session/create");
         assert_eq!(req.payload.args, json!({"request": {"cwd": "/x"}}));
     }
@@ -187,10 +197,13 @@ mod tests {
     #[test]
     fn follow_open_payload_has_address_and_assistant_stream() {
         let p = follow_open_payload("session-z", true);
-        assert_eq!(p.args, json!({"request": {
-            "address": {"kind": "session", "sessionId": "session-z"},
-            "assistantStream": true
-        }}));
+        assert_eq!(
+            p.args,
+            json!({"request": {
+                "address": {"kind": "session", "sessionId": "session-z"},
+                "assistantStream": true
+            }})
+        );
     }
 
     #[test]
@@ -213,7 +226,13 @@ mod spec_tests {
 
     #[test]
     fn goals_flat_family() {
-        for m in ["goals.get", "goals.edit", "goals.pause", "goals.resume", "goals.clear"] {
+        for m in [
+            "goals.get",
+            "goals.edit",
+            "goals.pause",
+            "goals.resume",
+            "goals.clear",
+        ] {
             let (ep, shape) = method_spec(m).unwrap_or_else(|| panic!("{m}"));
             assert!(ep.starts_with("goals/"));
             assert_eq!(shape, ArgsShape::Flat, "{m} 应为扁平型");
@@ -222,7 +241,14 @@ mod spec_tests {
 
     #[test]
     fn session_request_family() {
-        for m in ["session.create", "session.prompt", "session.cancel", "session.fork", "session.rename", "session.search"] {
+        for m in [
+            "session.create",
+            "session.prompt",
+            "session.cancel",
+            "session.fork",
+            "session.rename",
+            "session.search",
+        ] {
             let (_, shape) = method_spec(m).unwrap_or_else(|| panic!("{m}"));
             assert_eq!(shape, ArgsShape::Request, "{m} 应为包裹型");
         }

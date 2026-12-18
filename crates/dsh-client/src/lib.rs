@@ -42,7 +42,11 @@ impl DshGatewayClient {
             .timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client build");
-        Self { http, base_url: base_url.trim_end_matches('/').to_string(), cookie: std::sync::Mutex::new(String::new()) }
+        Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            cookie: std::sync::Mutex::new(String::new()),
+        }
     }
 
     /// 引导：GET 首页领取会话 Cookie（dsh web 免 token 机制 = 303+set-cookie，二次访问放行）。
@@ -51,24 +55,42 @@ impl DshGatewayClient {
     /// 传输错误。
     pub async fn bootstrap(&self) -> Result<(), ClientError> {
         // 第一跳：303 + set-cookie（LAN 免 token 入口）
-        let first = self.http.get(format!("{}/", self.base_url))
-            .send().await
+        let first = self
+            .http
+            .get(format!("{}/", self.base_url))
+            .send()
+            .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         self.capture_cookie(&first);
         if std::env::var("DSH_DEBUG").is_ok() {
-            let sc: Vec<String> = first.headers().get_all(reqwest::header::SET_COOKIE).iter().map(|h| format!("{h:?}")).collect();
+            let sc: Vec<String> = first
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .map(|h| format!("{h:?}"))
+                .collect();
             eprintln!("[boot] first={} set-cookie={sc:?}", first.status());
         }
         if first.status().is_server_error() {
-            return Err(ClientError::Transport(format!("bootstrap HTTP {}", first.status())));
+            return Err(ClientError::Transport(format!(
+                "bootstrap HTTP {}",
+                first.status()
+            )));
         }
         // 第二跳：带 cookie 再访问，确认 authority 会话生效（200 或继续 303→再抓一次）
-        let second = self.with_cookie(self.http.get(format!("{}/", self.base_url)))
-            .send().await
+        let second = self
+            .with_cookie(self.http.get(format!("{}/", self.base_url)))
+            .send()
+            .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         self.capture_cookie(&second);
         if std::env::var("DSH_DEBUG").is_ok() {
-            let sc: Vec<String> = second.headers().get_all(reqwest::header::SET_COOKIE).iter().map(|h| format!("{h:?}")).collect();
+            let sc: Vec<String> = second
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .map(|h| format!("{h:?}"))
+                .collect();
             eprintln!("[boot] second={} set-cookie={sc:?}", second.status());
         }
         Ok(())
@@ -85,7 +107,10 @@ impl DshGatewayClient {
             if let Ok(s) = v.to_str() {
                 let pair = s.split(';').next().unwrap_or("").trim();
                 if !pair.is_empty() {
-                    if let Ok(mut ck) = self.cookie.lock() { ck.clear(); ck.push_str(pair); }
+                    if let Ok(mut ck) = self.cookie.lock() {
+                        ck.clear();
+                        ck.push_str(pair);
+                    }
                 }
             }
         }
@@ -94,7 +119,9 @@ impl DshGatewayClient {
     /// 附上已持有的会话 Cookie（若有）。
     fn with_cookie(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Ok(ck) = self.cookie.lock() {
-            if !ck.is_empty() { req = req.header("cookie", ck.clone()); }
+            if !ck.is_empty() {
+                req = req.header("cookie", ck.clone());
+            }
         }
         req
     }
@@ -103,10 +130,18 @@ impl DshGatewayClient {
     ///
     /// # Errors
     /// 传输/鉴权/协议/网关错误以 [`ClientError`] 返回。
-    pub async fn call(&self, method: &str, business: serde_json::Value) -> Result<serde_json::Value, ClientError> {
+    pub async fn call(
+        &self,
+        method: &str,
+        business: serde_json::Value,
+    ) -> Result<serde_json::Value, ClientError> {
         let req = client_request(&format!("rpc-{}", uuid_like()), method, business)
             .ok_or_else(|| ClientError::Protocol(format!("unknown method: {method}")))?;
-        let resp = self.with_cookie(self.http.post(format!("{}/api/{}", self.base_url, req.method)))
+        let resp = self
+            .with_cookie(
+                self.http
+                    .post(format!("{}/api/{}", self.base_url, req.method)),
+            )
             .json(&req)
             .send()
             .await
@@ -117,14 +152,30 @@ impl DshGatewayClient {
         if !resp.status().is_success() {
             return Err(ClientError::Transport(format!("HTTP {}", resp.status())));
         }
-        let body: serde_json::Value = resp.json().await.map_err(|e| ClientError::Protocol(e.to_string()))?;
-        let result = body.get("result").ok_or_else(|| ClientError::Protocol("missing result".into()))?;
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let result = body
+            .get("result")
+            .ok_or_else(|| ClientError::Protocol("missing result".into()))?;
         if result.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-            let code = result.pointer("/error/code").and_then(serde_json::Value::as_str).unwrap_or("unknown").to_string();
-            let message = result.pointer("/error/message").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            let code = result
+                .pointer("/error/code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let message = result
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
             return Err(ClientError::Gateway { code, message });
         }
-        Ok(result.get("value").cloned().unwrap_or(serde_json::Value::Null))
+        Ok(result
+            .get("value")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
     }
 
     /// session/list（会话清单，含 running 标记）。
@@ -139,13 +190,22 @@ impl DshGatewayClient {
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn session_prompt(&self, session_id: &str, text: &str, mode: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("session.prompt", serde_json::json!({
-            "sessionId": session_id,
-            "mode": mode,
-            "requestId": format!("req-{}", uuid_like()),
-            "content": [{ "type": "text", "text": text }]
-        })).await
+    pub async fn session_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        mode: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call(
+            "session.prompt",
+            serde_json::json!({
+                "sessionId": session_id,
+                "mode": mode,
+                "requestId": format!("req-{}", uuid_like()),
+                "content": [{ "type": "text", "text": text }]
+            }),
+        )
+        .await
     }
 
     /// session/cancel（取消当前回合）。
@@ -153,29 +213,49 @@ impl DshGatewayClient {
     /// # Errors
     /// 见 [`ClientError`]。
     pub async fn session_cancel(&self, session_id: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("session.cancel", serde_json::json!({
-            "sessionId": session_id,
-            "requestId": format!("req-{}", uuid_like())
-        })).await
+        self.call(
+            "session.cancel",
+            serde_json::json!({
+                "sessionId": session_id,
+                "requestId": format!("req-{}", uuid_like())
+            }),
+        )
+        .await
     }
 
     /// session/events（unary 分页读历史基线）。
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn session_events_page(&self, session_id: &str, max_messages: u64) -> Result<serde_json::Value, ClientError> {
-        self.call("session.events", serde_json::json!({
-            "address": { "kind": "session", "sessionId": session_id },
-            "maxMessages": max_messages
-        })).await
+    pub async fn session_events_page(
+        &self,
+        session_id: &str,
+        max_messages: u64,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call(
+            "session.events",
+            serde_json::json!({
+                "address": { "kind": "session", "sessionId": session_id },
+                "maxMessages": max_messages
+            }),
+        )
+        .await
     }
 
     /// goals 家族（扁平 descriptor：agentId 为主键）。
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn goals_edit(&self, agent_id: &str, objective: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.edit", serde_json::json!({ "agentId": agent_id, "objective": objective })).await
+    pub async fn goals_edit(
+        &self,
+        agent_id: &str,
+        objective: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call(
+            "goals.edit",
+            serde_json::json!({ "agentId": agent_id, "objective": objective }),
+        )
+        .await
     }
 
     /// goals/pause。
@@ -183,7 +263,8 @@ impl DshGatewayClient {
     /// # Errors
     /// 见 [`ClientError`]。
     pub async fn goals_pause(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.pause", serde_json::json!({ "agentId": agent_id })).await
+        self.call("goals.pause", serde_json::json!({ "agentId": agent_id }))
+            .await
     }
 
     /// goals/resume。
@@ -191,7 +272,8 @@ impl DshGatewayClient {
     /// # Errors
     /// 见 [`ClientError`]。
     pub async fn goals_resume(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.resume", serde_json::json!({ "agentId": agent_id })).await
+        self.call("goals.resume", serde_json::json!({ "agentId": agent_id }))
+            .await
     }
 
     /// goals/clear。
@@ -199,7 +281,8 @@ impl DshGatewayClient {
     /// # Errors
     /// 见 [`ClientError`]。
     pub async fn goals_clear(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.clear", serde_json::json!({ "agentId": agent_id })).await
+        self.call("goals.clear", serde_json::json!({ "agentId": agent_id }))
+            .await
     }
 
     /// session/fork（派生子会话）。
@@ -207,15 +290,27 @@ impl DshGatewayClient {
     /// # Errors
     /// 见 [`ClientError`]。
     pub async fn session_fork(&self, session_id: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("session.fork", serde_json::json!({ "sessionId": session_id })).await
+        self.call(
+            "session.fork",
+            serde_json::json!({ "sessionId": session_id }),
+        )
+        .await
     }
 
     /// session/rename。
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn session_rename(&self, session_id: &str, title: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("session.rename", serde_json::json!({ "sessionId": session_id, "title": title })).await
+    pub async fn session_rename(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call(
+            "session.rename",
+            serde_json::json!({ "sessionId": session_id, "title": title }),
+        )
+        .await
     }
 
     /// session/search。
@@ -223,7 +318,8 @@ impl DshGatewayClient {
     /// # Errors
     /// 见 [`ClientError`]。
     pub async fn session_search(&self, query: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("session.search", serde_json::json!({ "query": query })).await
+        self.call("session.search", serde_json::json!({ "query": query }))
+            .await
     }
 
     /// workspace/list。
@@ -255,22 +351,34 @@ impl DshGatewayClient {
     /// # Errors
     /// 见 [`ClientError`]。
     pub async fn goals_get(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.get", serde_json::json!({ "agentId": agent_id })).await
+        self.call("goals.get", serde_json::json!({ "agentId": agent_id }))
+            .await
     }
 
     /// session/create（cwd/agentPreset/sessionId）。
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn session_create(&self, cwd: &str, agent_preset: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("session.create", serde_json::json!({ "cwd": cwd, "agentPreset": agent_preset })).await
+    pub async fn session_create(
+        &self,
+        cwd: &str,
+        agent_preset: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call(
+            "session.create",
+            serde_json::json!({ "cwd": cwd, "agentPreset": agent_preset }),
+        )
+        .await
     }
 }
 
 /// 简易 rpc-id（无随机依赖：纳秒计数足够用于请求/响应配对）。
 fn uuid_like() -> u128 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 /// mux 流客户端（remote.mux，0.3 流载体）。
@@ -284,21 +392,39 @@ use futures_util::{SinkExt, StreamExt};
 impl MuxStreamClient {
     #[must_use]
     pub fn new(base_url: &str, cookie: Option<String>) -> Self {
-        Self { base_url: base_url.trim_end_matches('/').to_string(), cookie }
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            cookie,
+        }
     }
 
     fn ws_url(&self) -> String {
-        format!("{}{}", self.base_url.replace("http://", "ws://").replace("https://", "wss://"), REMOTE_MUX_PATH)
+        format!(
+            "{}{}",
+            self.base_url
+                .replace("http://", "ws://")
+                .replace("https://", "wss://"),
+            REMOTE_MUX_PATH
+        )
     }
 
-    fn handshake_request(&self) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, ClientError> {
+    fn handshake_request(
+        &self,
+    ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, ClientError> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         // IntoClientRequest 从 uri 推导 Host/Upgrade/Key 标准头（避免手动 host 头重复）
-        let mut req = self.ws_url().into_client_request().map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let mut req = self
+            .ws_url()
+            .into_client_request()
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let headers = req.headers_mut();
         // IntoClientRequest 已自动生成 Upgrade/Key/Version 标准头；仅追加 cookie
         if let Some(ck) = &self.cookie {
-            headers.insert("cookie", ck.parse().map_err(|_| ClientError::Protocol("bad cookie".into()))?);
+            headers.insert(
+                "cookie",
+                ck.parse()
+                    .map_err(|_| ClientError::Protocol("bad cookie".into()))?,
+            );
         }
         Ok(req)
     }
@@ -337,9 +463,11 @@ impl MuxStreamClient {
             endpoint: "session/follow".into(),
             payload: follow_open_payload(session_id, true),
         };
-        tx.send(Message::Text(serde_json::to_string(&open).map_err(|e| ClientError::Protocol(e.to_string()))?))
-            .await
-            .map_err(|e| ClientError::Transport(format!("send open: {e}")))?;
+        tx.send(Message::Text(
+            serde_json::to_string(&open).map_err(|e| ClientError::Protocol(e.to_string()))?,
+        ))
+        .await
+        .map_err(|e| ClientError::Transport(format!("send open: {e}")))?;
         tracing::debug!("mux open frame sent");
 
         loop {

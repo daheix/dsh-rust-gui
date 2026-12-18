@@ -23,7 +23,11 @@ fn main() -> eframe::Result {
             .with_title("dsh-rust-gui"),
         ..Default::default()
     };
-    eframe::run_native("dsh-rust-gui", options, Box::new(|_cc| Ok(Box::new(DshApp::default()))))
+    eframe::run_native(
+        "dsh-rust-gui",
+        options,
+        Box::new(|_cc| Ok(Box::new(DshApp::default()))),
+    )
 }
 
 /// 应用状态（egui 侧持有；数据由 bridge 事件驱动更新）。
@@ -103,11 +107,17 @@ impl DshApp {
 
     /// 拉当前会话 goal。
     fn refresh_goal(&mut self) {
-        let Some(sid) = self.current_sid.clone() else { return };
+        let Some(sid) = self.current_sid.clone() else {
+            return;
+        };
         let tx = self.bridge.sender();
         let client = Arc::clone(&self.client);
         self.bridge.spawn_on(async move {
-            let goal = client.goals_get(&sid).await.ok().and_then(|v| parse_goal(&v));
+            let goal = client
+                .goals_get(&sid)
+                .await
+                .ok()
+                .and_then(|v| parse_goal(&v));
             let _ = tx.send(AppEvent::Goal(goal));
         });
     }
@@ -115,7 +125,9 @@ impl DshApp {
     /// 会话实时视图：HTTP 分页轮询（web 端 history 轮询兜底同构；1s 增量）。
     /// mux follow 流作为后续优化（idle 会话静默问题待深挖，roadmap 记录）。
     fn start_follow(&mut self) {
-        let Some(sid) = self.current_sid.clone() else { return };
+        let Some(sid) = self.current_sid.clone() else {
+            return;
+        };
         let tx = self.bridge.sender();
         let client = Arc::clone(&self.client);
         self.bridge.spawn_on(async move {
@@ -150,7 +162,11 @@ impl DshApp {
                 Ok(v) => {
                     let _ = tx.send(AppEvent::Notice(format!(
                         "已发送（{}）",
-                        v.get("accepted").and_then(|a| a.as_bool()).unwrap_or(false).then_some("已接单").unwrap_or("排队")
+                        v.get("accepted")
+                            .and_then(|a| a.as_bool())
+                            .unwrap_or(false)
+                            .then_some("已接单")
+                            .unwrap_or("排队")
                     )));
                 }
                 Err(e) => {
@@ -230,7 +246,10 @@ impl DshApp {
                 ui.label(egui::RichText::new("dsh-rust-gui").strong());
                 ui.separator();
                 if let Some(g) = &self.goal {
-                    ui.label(egui::RichText::new(format!("⚡ {}", ellipsis(&g.objective, 40))).color(egui::Color32::LIGHT_BLUE));
+                    ui.label(
+                        egui::RichText::new(format!("⚡ {}", ellipsis(&g.objective, 40)))
+                            .color(egui::Color32::LIGHT_BLUE),
+                    );
                     if let Some(r) = g.rounds_started {
                         ui.label(format!("第{r}轮"));
                     }
@@ -246,102 +265,119 @@ impl DshApp {
         });
 
         // 右状态面板
-        egui::SidePanel::right("status").resizable(true).default_width(240.0).show(ctx, |ui| {
-            ui.heading("状态");
-            ui.separator();
-            ui.label(egui::RichText::new("GOAL").weak());
-            match &self.goal {
-                Some(g) => {
-                    ui.label(ellipsis(&g.objective, 40));
-                    if let Some(p) = &g.phase {
-                        ui.label(format!("阶段 {p}"));
+        egui::SidePanel::right("status")
+            .resizable(true)
+            .default_width(240.0)
+            .show(ctx, |ui| {
+                ui.heading("状态");
+                ui.separator();
+                ui.label(egui::RichText::new("GOAL").weak());
+                match &self.goal {
+                    Some(g) => {
+                        ui.label(ellipsis(&g.objective, 40));
+                        if let Some(p) = &g.phase {
+                            ui.label(format!("阶段 {p}"));
+                        }
+                        if let Some(r) = g.rounds_started {
+                            ui.label(format!("第 {r} 轮"));
+                        }
                     }
-                    if let Some(r) = g.rounds_started {
-                        ui.label(format!("第 {r} 轮"));
+                    None => {
+                        ui.label(egui::RichText::new("（无）").weak());
                     }
                 }
-                None => { ui.label(egui::RichText::new("（无）").weak()); }
-            }
-            ui.separator();
-            ui.label(egui::RichText::new("子代理").weak());
-            ui.label("（M5 接入 subagent.list）");
-            ui.separator();
-            ui.label(egui::RichText::new("队列").weak());
-            ui.label(format!("{} 条消息", self.core.view().messages.len()));
-        });
+                ui.separator();
+                ui.label(egui::RichText::new("子代理").weak());
+                ui.label("（M5 接入 subagent.list）");
+                ui.separator();
+                ui.label(egui::RichText::new("队列").weak());
+                ui.label(format!("{} 条消息", self.core.view().messages.len()));
+            });
 
         // 左会话栏
-        egui::SidePanel::left("sessions").resizable(true).default_width(220.0).show(ctx, |ui| {
-            ui.heading("会话");
-            ui.separator();
-            let sessions_snapshot: Vec<(String, Option<String>, bool)> = self
-                .sessions
-                .iter()
-                .map(|s| (s.session_id.clone(), s.cwd.clone(), s.running))
-                .collect();
-            for (sid_s, cwd_s, running_s) in &sessions_snapshot {
-                let is_current = self.current_sid.as_deref() == Some(sid_s.as_str());
-                let label = format!(
-                    "{} {} · {}",
-                    if *running_s { "⚡" } else { " " },
-                    cwd_s.as_deref().and_then(|c| c.split('/').next_back()).unwrap_or("?"),
-                    &sid_s[..8.min(sid_s.len())]
-                );
-                let rich = egui::RichText::new(label)
-                    .color(if is_current {
+        egui::SidePanel::left("sessions")
+            .resizable(true)
+            .default_width(220.0)
+            .show(ctx, |ui| {
+                ui.heading("会话");
+                ui.separator();
+                let sessions_snapshot: Vec<(String, Option<String>, bool)> = self
+                    .sessions
+                    .iter()
+                    .map(|s| (s.session_id.clone(), s.cwd.clone(), s.running))
+                    .collect();
+                for (sid_s, cwd_s, running_s) in &sessions_snapshot {
+                    let is_current = self.current_sid.as_deref() == Some(sid_s.as_str());
+                    let label = format!(
+                        "{} {} · {}",
+                        if *running_s { "⚡" } else { " " },
+                        cwd_s
+                            .as_deref()
+                            .and_then(|c| c.split('/').next_back())
+                            .unwrap_or("?"),
+                        &sid_s[..8.min(sid_s.len())]
+                    );
+                    let rich = egui::RichText::new(label).color(if is_current {
                         egui::Color32::WHITE
                     } else if *running_s {
                         egui::Color32::LIGHT_BLUE
                     } else {
                         egui::Color32::GRAY
                     });
-                if ui.button(rich).clicked() {
-                    let sid = sid_s.clone();
-                    self.switch_session(&sid);
-                    return; // 借用结束（切换后 state 变化下一帧重绘）
+                    if ui.button(rich).clicked() {
+                        let sid = sid_s.clone();
+                        self.switch_session(&sid);
+                        return; // 借用结束（切换后 state 变化下一帧重绘）
+                    }
                 }
-            }
-        });
+            });
 
         // 中央对话流
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                let view = self.core.view();
-                if view.messages.is_empty() && view.streaming_text.is_empty() {
-                    ui.label(egui::RichText::new("开始对话 — 输入并按 Enter 发送").weak());
-                }
-                for m in &view.messages {
-                    if m.injected {
-                        continue;
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let view = self.core.view();
+                    if view.messages.is_empty() && view.streaming_text.is_empty() {
+                        ui.label(egui::RichText::new("开始对话 — 输入并按 Enter 发送").weak());
                     }
-                    match m.role.as_str() {
-                        "user" => {
-                            ui.label(egui::RichText::new(format!("> {}", ellipsis(&m.text, 200)))
-                                .background_color(egui::Color32::from_gray(40)));
+                    for m in &view.messages {
+                        if m.injected {
+                            continue;
                         }
-                        "assistant" => {
-                            ui.label(ellipsis(&m.text, 400));
+                        match m.role.as_str() {
+                            "user" => {
+                                ui.label(
+                                    egui::RichText::new(format!("> {}", ellipsis(&m.text, 200)))
+                                        .background_color(egui::Color32::from_gray(40)),
+                                );
+                            }
+                            "assistant" => {
+                                ui.label(ellipsis(&m.text, 400));
+                            }
+                            "tool" => {
+                                let name = m.tool_name.as_deref().unwrap_or("?");
+                                let result = m.tool_result.as_deref().unwrap_or("");
+                                ui.collapsing(format!("🔧 {name}"), |ui| {
+                                    if let Some(a) = &m.tool_args {
+                                        ui.monospace(ellipsis(a, 200));
+                                    }
+                                    if !result.is_empty() {
+                                        ui.monospace(ellipsis(result, 300));
+                                    }
+                                });
+                            }
+                            _ => {}
                         }
-                        "tool" => {
-                            let name = m.tool_name.as_deref().unwrap_or("?");
-                            let result = m.tool_result.as_deref().unwrap_or("");
-                            ui.collapsing(format!("🔧 {name}"), |ui| {
-                                if let Some(a) = &m.tool_args {
-                                    ui.monospace(ellipsis(a, 200));
-                                }
-                                if !result.is_empty() {
-                                    ui.monospace(ellipsis(result, 300));
-                                }
-                            });
-                        }
-                        _ => {}
+                        ui.add_space(2.0);
                     }
-                    ui.add_space(2.0);
-                }
-                if !view.streaming_text.is_empty() {
-                    ui.label(egui::RichText::new(&view.streaming_text).color(egui::Color32::LIGHT_GREEN));
-                }
-            });
+                    if !view.streaming_text.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&view.streaming_text)
+                                .color(egui::Color32::LIGHT_GREEN),
+                        );
+                    }
+                });
         });
 
         // 底部输入行
@@ -351,7 +387,10 @@ impl DshApp {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.composer).desired_width(f32::INFINITY),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.composer.trim().is_empty() {
+                if resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !self.composer.trim().is_empty()
+                {
                     let text = std::mem::take(&mut self.composer);
                     self.send_message(&text);
                 }

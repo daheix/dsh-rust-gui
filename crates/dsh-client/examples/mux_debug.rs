@@ -12,8 +12,14 @@ async fn main() {
     eprintln!("sid={sid}");
 
     // 先 prompt 触发生成
-    let ack = gw.session_prompt(&sid, "count from 1 to 10 slowly", "queue").await.expect("prompt");
-    eprintln!("prompt ack: {}", serde_json::to_string(&ack).unwrap_or_default());
+    let ack = gw
+        .session_prompt(&sid, "count from 1 to 10 slowly", "queue")
+        .await
+        .expect("prompt");
+    eprintln!(
+        "prompt ack: {}",
+        serde_json::to_string(&ack).unwrap_or_default()
+    );
 
     // follow 流
     let mux = MuxStreamClient::new(&base, Some(cookie));
@@ -21,9 +27,16 @@ async fn main() {
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<String>(128);
     let follow_sid = sid.clone();
     let mux_task = tokio::spawn(async move {
-        if let Err(e) = mux.follow_session(&follow_sid, move |value| {
-            let _ = frame_tx.try_send(serde_json::to_string(&value).unwrap_or_default());
-        }, shutdown_rx).await {
+        if let Err(e) = mux
+            .follow_session(
+                &follow_sid,
+                move |value| {
+                    let _ = frame_tx.try_send(serde_json::to_string(&value).unwrap_or_default());
+                },
+                shutdown_rx,
+            )
+            .await
+        {
             eprintln!("mux task ERR: {e}");
         }
     });
@@ -32,9 +45,16 @@ async fn main() {
     let mut n = 0;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        if std::time::Instant::now() > deadline { break; }
+        if std::time::Instant::now() > deadline {
+            break;
+        }
         match tokio::time::timeout(std::time::Duration::from_secs(5), frame_rx.recv()).await {
-            Ok(Some(f)) => { n += 1; if n <= 5 { eprintln!("frame {n}: {f}"); } }
+            Ok(Some(f)) => {
+                n += 1;
+                if n <= 5 {
+                    eprintln!("frame {n}: {f}");
+                }
+            }
             Ok(None) => break,
             Err(_) => continue,
         }

@@ -15,7 +15,9 @@ async fn main() {
             req.headers_mut().insert("cookie", v);
         }
     }
-    let (mut ws, resp) = tokio_tungstenite::connect_async(req).await.expect("connect");
+    let (mut ws, resp) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect");
     eprintln!("connected, status={}", resp.status());
     let (mut tx, mut rx) = ws.split();
     let open = serde_json::json!({
@@ -27,19 +29,39 @@ async fn main() {
             "assistantStream": true
         }}}
     });
-    tx.send(Message::Text(serde_json::to_string(&open).unwrap())).await.expect("send open");
+    tx.send(Message::Text(serde_json::to_string(&open).unwrap()))
+        .await
+        .expect("send open");
     eprintln!("open 帧已发");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut n = 0;
     loop {
-        if std::time::Instant::now() > deadline { break; }
+        if std::time::Instant::now() > deadline {
+            break;
+        }
         match tokio::time::timeout(std::time::Duration::from_secs(8), rx.next()).await {
-            Ok(Some(Ok(Message::Text(t)))) => { n += 1; eprintln!("frame {n}: {}", &t[..t.len().min(200)]); }
-            Ok(Some(Ok(Message::Ping(p)))) => { let _ = tx.send(Message::Pong(p)).await; }
-            Ok(Some(Ok(_))) => { n += 1; }
-            Ok(Some(Err(e))) => { eprintln!("ws item err: {e}"); break; }
-            Ok(None) => { eprintln!("stream end (closed)"); break; }
-            Err(_) => { eprintln!("timeout waiting frame"); break; }
+            Ok(Some(Ok(Message::Text(t)))) => {
+                n += 1;
+                eprintln!("frame {n}: {}", &t[..t.len().min(200)]);
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = tx.send(Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(_))) => {
+                n += 1;
+            }
+            Ok(Some(Err(e))) => {
+                eprintln!("ws item err: {e}");
+                break;
+            }
+            Ok(None) => {
+                eprintln!("stream end (closed)");
+                break;
+            }
+            Err(_) => {
+                eprintln!("timeout waiting frame");
+                break;
+            }
         }
     }
     eprintln!("总帧: {n}");

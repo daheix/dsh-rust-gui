@@ -65,7 +65,12 @@ impl RuntimeBridge {
             .name("tokio-runtime".into())
             .spawn(move || rt.block_on(std::future::pending::<()>()))
             .expect("spawn tokio thread");
-        Self { runtime, events: rx, tx, _handle: handle }
+        Self {
+            runtime,
+            events: rx,
+            tx,
+            _handle: handle,
+        }
     }
 
     /// 把 future 提交 runtime 执行。
@@ -114,10 +119,22 @@ pub fn parse_sessions(value: &serde_json::Value) -> Vec<SessionSummary> {
                 .filter_map(|s| {
                     Some(SessionSummary {
                         session_id: s.get("sessionId")?.as_str()?.to_string(),
-                        cwd: s.get("cwd").and_then(serde_json::Value::as_str).map(String::from),
-                        running: s.get("running").and_then(serde_json::Value::as_bool).unwrap_or(false),
-                        blank: s.get("blank").and_then(serde_json::Value::as_bool).unwrap_or(false),
-                        agent_preset: s.get("agentPreset").and_then(serde_json::Value::as_str).map(String::from),
+                        cwd: s
+                            .get("cwd")
+                            .and_then(serde_json::Value::as_str)
+                            .map(String::from),
+                        running: s
+                            .get("running")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                        blank: s
+                            .get("blank")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                        agent_preset: s
+                            .get("agentPreset")
+                            .and_then(serde_json::Value::as_str)
+                            .map(String::from),
                         updated_at: s.get("updatedAt").and_then(serde_json::Value::as_u64),
                     })
                 })
@@ -140,7 +157,10 @@ pub fn parse_goal(value: &serde_json::Value) -> Option<GoalSummary> {
     let objective = g.get("objective")?.as_str()?.to_string();
     Some(GoalSummary {
         objective,
-        phase: g.get("phase").and_then(serde_json::Value::as_str).map(String::from),
+        phase: g
+            .get("phase")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
         rounds_started: g.get("roundsStarted").and_then(serde_json::Value::as_i64),
     })
 }
