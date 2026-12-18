@@ -249,11 +249,25 @@ impl DshGatewayClient {
     pub async fn goals_edit(
         &self,
         agent_id: &str,
-        objective: &str,
+        goal_id: &str,
+        revision: u64,
+        objective: Option<&str>,
+        max_goal_rounds: Option<u64>,
     ) -> Result<serde_json::Value, ClientError> {
+        let mut patch = serde_json::Map::new();
+        if let Some(o) = objective {
+            patch.insert("objective".into(), serde_json::Value::String(o.to_string()));
+        }
+        if let Some(r) = max_goal_rounds {
+            patch.insert("maxGoalRounds".into(), serde_json::Value::Number(r.into()));
+        }
         self.call(
             "goals.edit",
-            serde_json::json!({ "agentId": agent_id, "objective": objective }),
+            serde_json::json!({
+                "agentId": agent_id,
+                "ref": { "id": goal_id, "revision": revision },
+                "patch": patch
+            }),
         )
         .await
     }
