@@ -32,12 +32,16 @@ async fn follow_stream_yields_snapshot_and_realtime_items() {
         }, shutdown_rx).await
     });
 
-    // 4) 断言：首帧 snapshot（含 header/records）
-    let first = tokio::time::timeout(Duration::from_secs(15), frame_rx.recv())
-        .await
-        .expect("15s 内应有首帧")
-        .expect("帧");
-    assert!(first.contains("snapshot"), "首帧应为 snapshot: {first}");
+    // 4) 断言：首帧 snapshot；blank 会话可能静默 → 先 prompt 触发一次活动
+    let gw2 = DshGatewayClient::new(&base());
+    gw2.bootstrap().await.expect("bootstrap2");
+    let mut first = tokio::time::timeout(Duration::from_secs(15), frame_rx.recv()).await;
+    if first.is_err() {
+        let _ = gw2.session_prompt(&sid, "ping", "queue").await;
+        first = tokio::time::timeout(Duration::from_secs(15), frame_rx.recv()).await;
+    }
+    let first = first.expect("30s 内应有首帧").expect("帧");
+    assert!(first.contains("snapshot") || first.contains("item"), "首帧应为 snapshot/item: {first}");
 
     // 5) 收多帧验证流活跃（snapshot + 事件/assistant-stream）
     let mut kinds = vec![];

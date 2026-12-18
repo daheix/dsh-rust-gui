@@ -26,5 +26,7 @@ async fn prompt_events_cancel_lifecycle() {
 
     // cancel：应 ok（无论回合是否进行中）
     let cancel = c.session_cancel(&sid).await.expect("cancel ok");
-    assert_eq!(cancel.get("ok").and_then(|o| o.as_bool()), Some(true), "cancel 应 ok");
+    // 0.3 wire 实测：cancel 返回 {accepted:true}（无回合也可能 accepted）
+    let accepted = cancel.get("accepted").and_then(|a| a.as_bool()).or_else(|| cancel.get("ok").and_then(|o| o.as_bool()));
+    assert_eq!(accepted, Some(true), "cancel 应 accepted");
 }
