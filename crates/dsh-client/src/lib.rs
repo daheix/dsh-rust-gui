@@ -338,7 +338,63 @@ impl DshGatewayClient {
         self.call("skills.list", serde_json::json!({})).await
     }
 
-    /// job/list。
+    /// workspace/create（新建工作区）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn workspace_create(&self, name: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("workspace.create", serde_json::json!({ "name": name })).await
+    }
+
+    /// workspace/pick（切换工作区）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn workspace_pick(&self, workspace_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("workspace.pick", serde_json::json!({ "workspaceId": workspace_id })).await
+    }
+
+    /// workspace/archiveSession（归档会话）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn workspace_archive_session(&self, session_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("workspace.archiveSession", serde_json::json!({ "sessionId": session_id })).await
+    }
+
+    /// workspace/pinSession（置顶会话）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn workspace_pin_session(&self, session_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("workspace.pinSession", serde_json::json!({ "sessionId": session_id })).await
+    }
+
+    /// skills/load（加载技能）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn skills_load(&self, name: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("skills.load", serde_json::json!({ "name": name })).await
+    }
+
+    /// skills/unload。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn skills_unload(&self, name: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("skills.unload", serde_json::json!({ "name": name })).await
+    }
+
+    /// job/kill（终止任务）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn job_kill(&self, job_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("job.kill", serde_json::json!({ "jobId": job_id })).await
+    }
+
+    /// goals/get（当前会话 goal；扁平 descriptor）。
     ///
     /// # Errors
     /// 见 [`ClientError`]。
