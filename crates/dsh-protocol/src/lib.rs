@@ -118,6 +118,7 @@ pub fn method_spec(method: &str) -> Option<(&'static str, ArgsShape)> {
         "session.page" => ("session/page", ArgsShape::Request),
         "goals.get" => ("goals/get", ArgsShape::Flat),
         "goals.edit" => ("goals/edit", ArgsShape::Flat),
+        // pause/resume/clear 需 goal ref（goals/get 响应的 id 字段）——args 形态由调用方构造
         "goals.pause" => ("goals/pause", ArgsShape::Flat),
         "goals.resume" => ("goals/resume", ArgsShape::Flat),
         "goals.clear" => ("goals/clear", ArgsShape::Flat),
