@@ -262,8 +262,8 @@ impl DshGatewayClient {
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn goals_pause(&self, agent_id: &str, goal_ref: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.pause", serde_json::json!({ "agentId": agent_id, "ref": goal_ref }))
+    pub async fn goals_pause(&self, agent_id: &str, goal_id: &str, revision: u64) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.pause", serde_json::json!({ "agentId": agent_id, "ref": {"id": goal_id, "revision": revision} }))
             .await
     }
 
@@ -271,8 +271,8 @@ impl DshGatewayClient {
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn goals_resume(&self, agent_id: &str, goal_ref: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.resume", serde_json::json!({ "agentId": agent_id, "ref": goal_ref }))
+    pub async fn goals_resume(&self, agent_id: &str, goal_id: &str, revision: u64) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.resume", serde_json::json!({ "agentId": agent_id, "ref": {"id": goal_id, "revision": revision} }))
             .await
     }
 
@@ -280,8 +280,8 @@ impl DshGatewayClient {
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn goals_clear(&self, agent_id: &str, goal_ref: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("goals.clear", serde_json::json!({ "agentId": agent_id, "ref": goal_ref }))
+    pub async fn goals_clear(&self, agent_id: &str, goal_id: &str, revision: u64) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.clear", serde_json::json!({ "agentId": agent_id, "ref": {"id": goal_id, "revision": revision} }))
             .await
     }
 

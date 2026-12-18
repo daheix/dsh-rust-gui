@@ -226,7 +226,7 @@ impl DshApp {
             let result = match action.as_str() {
                 "pause" => client.goals_pause(&sid, &goal_ref).await,
                 "resume" => client.goals_resume(&sid, &goal_ref).await,
-                "clear" => client.goals_clear(&sid, &goal_ref).await,
+                "clear" => client.goals_clear(&sid, &goal_ref, revision).await,
                 _ => Ok(serde_json::Value::Null),
             };
             let msg = match result {
