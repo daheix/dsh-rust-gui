@@ -18,7 +18,7 @@ async fn session_rename_and_search() {
     eprintln!("rename: {}", serde_json::to_string(&renamed).unwrap_or_default().chars().take(100).collect::<String>());
     // session search 在该部署中可能禁用（session-query index openAt="never"）——容错
     match c.session_search("rust-gui-test").await {
-        Ok(v) => eprintln!("search: {}", serde_json::to_string(v).unwrap_or_default().chars().take(100).collect::<String>()),
+        Ok(v) => eprintln!("search: {}", serde_json::to_string(&v).unwrap_or_default().chars().take(100).collect::<String>()),
         Err(e) => eprintln!("search 容错: {e}"),
     }
 }
