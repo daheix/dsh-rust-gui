@@ -135,6 +135,41 @@ impl DshGatewayClient {
         self.call("session.list", serde_json::json!({})).await
     }
 
+    /// session/prompt（发送消息；0.3 wire 必填 mode+requestId+content）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_prompt(&self, session_id: &str, text: &str, mode: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("session.prompt", serde_json::json!({
+            "sessionId": session_id,
+            "mode": mode,
+            "requestId": format!("req-{}", uuid_like()),
+            "content": [{ "type": "text", "text": text }]
+        })).await
+    }
+
+    /// session/cancel（取消当前回合）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_cancel(&self, session_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("session.cancel", serde_json::json!({
+            "sessionId": session_id,
+            "requestId": format!("req-{}", uuid_like())
+        })).await
+    }
+
+    /// session/events（unary 分页读历史基线）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_events_page(&self, session_id: &str, max_messages: u64) -> Result<serde_json::Value, ClientError> {
+        self.call("session.events", serde_json::json!({
+            "address": { "kind": "session", "sessionId": session_id },
+            "maxMessages": max_messages
+        })).await
+    }
+
     /// goals/get（当前会话 goal；扁平 descriptor）。
     ///
     /// # Errors

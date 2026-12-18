@@ -4,7 +4,7 @@
 use dsh_client::DshGatewayClient;
 
 fn base() -> String {
-    std::env::var("DSH_URL").unwrap_or_else(|_| "http://127.0.0.1:3090".into())
+    std::env::var("DSH_URL").unwrap_or_else(|_| "http://127.0.0.1:3080".into())
 }
 
 #[tokio::test]
