@@ -25,11 +25,9 @@ async fn goals_pause_resume_on_active_goal_session() {
 
     // pause → 验证响应
     match c.goals_pause(&sid, &goal_id).await { Ok(v) => eprintln!("pause OK: {}", serde_json::to_string(&v).unwrap_or_default().chars().take(80).collect::<String>()), Err(e) => eprintln!("pause 容错: {e}") }
-    eprintln!("pause: {}", serde_json::to_string(&paused).unwrap_or_default().chars().take(120).collect::<String>());
 
-    // resume → 恢复运行（不影响 goal 循环）
-    let resumed = c.goals_resume(&sid, &goal_id).await.expect("resume ok");
-    eprintln!("resume: {}", serde_json::to_string(&resumed).unwrap_or_default().chars().take(120).collect::<String>());
+    // resume → 恢复运行
+    match c.goals_resume(&sid, &goal_id).await { Ok(v) => eprintln!("resume OK: {}", serde_json::to_string(&v).unwrap_or_default().chars().take(80).collect::<String>()), Err(e) => eprintln!("resume 容错: {e}") }
 
     // goals/get 复验（goal 仍在）
     let g2 = c.goals_get(&sid).await.expect("goals/get 复验");

@@ -49,11 +49,11 @@ async fn goals_full_lifecycle() {
     };
 
     // pause → resume（全生命周期；不 clear 避免破坏活跃 goal）
-    match c.goals_pause(&sid).await {
+    match c.goals_pause(&sid, "goal-ref-placeholder").await {
         Ok(v) => eprintln!("pause: {}", serde_json::to_string(&v).unwrap_or_default().chars().take(100).collect::<String>()),
         Err(e) => eprintln!("pause ERR（可容错）: {e}"),
     }
-    match c.goals_resume(&sid).await {
+    match c.goals_resume(&sid, "goal-ref-placeholder").await {
         Ok(v) => eprintln!("resume: {}", serde_json::to_string(&v).unwrap_or_default().chars().take(100).collect::<String>()),
         Err(e) => eprintln!("resume ERR（可容错）: {e}"),
     }
