@@ -211,6 +211,11 @@ impl DshApp {
         if self.goal_action_busy {
             return;
         }
+        // goal_ref 从 goals/get 的响应 id 字段取（App state 缓存）
+        let Some(goal_ref) = self.goal.as_ref().and_then(|g| g.goal_id.clone()) else {
+            self.notice = "无 goal 可操作".into();
+            return;
+        };
         self.goal_action_busy = true;
         let tx = self.bridge.sender();
         let client = Arc::clone(&self.client);
@@ -219,9 +224,9 @@ impl DshApp {
         self.notice = format!("goal {action} 执行中…");
         self.bridge.spawn_on(async move {
             let result = match action.as_str() {
-                "pause" => client.goals_pause(&sid).await,
-                "resume" => client.goals_resume(&sid).await,
-                "clear" => client.goals_clear(&sid).await,
+                "pause" => client.goals_pause(&sid, &goal_ref).await,
+                "resume" => client.goals_resume(&sid, &goal_ref).await,
+                "clear" => client.goals_clear(&sid, &goal_ref).await,
                 _ => Ok(serde_json::Value::Null),
             };
             let msg = match result {

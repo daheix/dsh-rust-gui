@@ -40,6 +40,8 @@ pub struct GoalSummary {
     pub objective: String,
     pub phase: Option<String>,
     pub rounds_started: Option<i64>,
+    /// goal id（goals/pause|resume|clear 的 ref 参数）
+    pub goal_id: Option<String>,
 }
 
 /// tokio runtime 桥：持有 runtime 线程与事件通道。
@@ -164,6 +166,7 @@ pub fn parse_goal(value: &serde_json::Value) -> Option<GoalSummary> {
             .and_then(serde_json::Value::as_str)
             .map(String::from),
         rounds_started: g.get("roundsStarted").and_then(serde_json::Value::as_i64),
+        goal_id: g.get("id").and_then(serde_json::Value::as_str).map(String::from),
     })
 }
 
