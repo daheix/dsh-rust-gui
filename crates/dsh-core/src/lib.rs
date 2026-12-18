@@ -173,6 +173,34 @@ impl Folder {
         self.view.running = true;
     }
 
+    /// 应用一个 0.3 follow 流 value 帧（snapshot/assistant-stream/event…）。
+    pub fn apply_frame(&mut self, value: &Value) {
+        let vtype = value.get("type").and_then(Value::as_str).unwrap_or("");
+        match vtype {
+            "snapshot" => {
+                for record in value.get("records").and_then(Value::as_array).unwrap_or(&vec![]) {
+                    if let Some(event) = record.get("event") {
+                        self.apply_event(event);
+                    }
+                }
+                if let Some(cursor) = value.get("cursor").and_then(Value::as_i64) {
+                    self.view.cursor = cursor;
+                }
+            }
+            "assistant-stream" => {
+                if let Some(frame) = value.get("frame") {
+                    self.apply_chunk(frame);
+                }
+            }
+            "event" => {
+                if let Some(event) = value.get("event") {
+                    self.apply_event(event);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 流式草稿正文（按 block 顺序拼接文本块）。
     #[must_use]
     pub fn draft_text(&self) -> String {

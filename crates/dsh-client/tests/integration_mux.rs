@@ -26,8 +26,9 @@ async fn follow_stream_yields_snapshot_and_realtime_items() {
     let mux = MuxStreamClient::new(&base(), Some(cookie));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let follow_sid = sid.clone();
     let mux_task = tokio::spawn(async move {
-        mux.follow_session(&sid, move |value| {
+        mux.follow_session(&follow_sid, move |value| {
             let _ = frame_tx.try_send(serde_json::to_string(&value).unwrap_or_default());
         }, shutdown_rx).await
     });

@@ -1,53 +1,386 @@
-//! dsh-app — eframe/egui 界面（web 同构三栏布局）。
+//! dsh-app — eframe/egui 界面（web 同构三栏布局，真实数据接线）。
+//!
+//! M4（2026-12-19）：tokio runtime 桥 + follow 流 → dsh-core Folder → egui 渲染。
+//! 布局对标 web：左会话栏（⚡running/goal）/ 中对话流（流式草稿）/ 右状态面板 / 底部输入。
 
+mod bridge;
+
+use bridge::{parse_goal, parse_sessions, AppEvent, RuntimeBridge};
+use dsh_client::DshGatewayClient;
+use dsh_core::{ConversationView, Folder};
 use eframe::egui;
+use std::sync::Arc;
 
 fn main() -> eframe::Result {
-    let _ = tracing_subscriber::fmt().with_env_filter(
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-    ).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .try_init();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_title("dsh-rust-gui"),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1400.0, 900.0])
+            .with_title("dsh-rust-gui"),
         ..Default::default()
     };
     eframe::run_native("dsh-rust-gui", options, Box::new(|_cc| Ok(Box::new(DshApp::default()))))
 }
 
+/// 应用状态（egui 侧持有；数据由 bridge 事件驱动更新）。
 struct DshApp {
+    bridge: RuntimeBridge,
+    client: Arc<DshGatewayClient>,
+    base_url: String,
+    /// 会话清单（左栏）
+    sessions: Vec<bridge::SessionSummary>,
+    /// 当前会话 id
+    current_sid: Option<String>,
+    /// goal（右栏）
+    goal: Option<bridge::GoalSummary>,
+    /// 对话折叠视图（中栏）
+    core: Folder,
+    /// 输入行内容
     composer: String,
-    status: String,
+    /// 通知横幅
+    notice: String,
+    /// 错误横幅
+    error: String,
+    bootstrap_done: bool,
+    /// 当前会话 cwd（发消息/新建时用）
+    current_cwd: Option<String>,
 }
 
 impl Default for DshApp {
-    fn default() -> Self { Self { composer: String::new(), status: "M4 骨架：三栏布局（左会话/中对话/右状态）".into() } }
+    fn default() -> Self {
+        let base_url = std::env::var("DSH_URL").unwrap_or_else(|_| "http://127.0.0.1:3080".into());
+        let client = Arc::new(DshGatewayClient::new(&base_url));
+        Self {
+            bridge: RuntimeBridge::new(),
+            client,
+            base_url,
+            sessions: Vec::new(),
+            current_sid: None,
+            current_cwd: None,
+            goal: None,
+            core: Folder::new(),
+            composer: String::new(),
+            notice: String::new(),
+            error: String::new(),
+            bootstrap_done: false,
+        }
+    }
+}
+
+impl DshApp {
+    /// 启动后拉会话清单 + 选第一个 running（无则最新非 blank）。
+    fn bootstrap_sessions(&mut self) {
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        self.bridge.spawn_on(async move {
+            match client.session_list().await {
+                Ok(v) => {
+                    let items = parse_sessions(&v);
+                    let pick = items
+                        .iter()
+                        .find(|s| s.running && !s.blank)
+                        .or_else(|| items.iter().find(|s| !s.blank))
+                        .cloned();
+                    let _ = tx.send(AppEvent::Sessions(items));
+                    if let Some(p) = pick {
+                        let _ = tx.send(AppEvent::SessionPicked(
+                            p.session_id.clone(),
+                            p.cwd.clone(),
+                            p.agent_preset.clone(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("session/list: {e}")));
+                }
+            }
+        });
+    }
+
+    /// 拉当前会话 goal。
+    fn refresh_goal(&mut self) {
+        let Some(sid) = self.current_sid.clone() else { return };
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        self.bridge.spawn_on(async move {
+            let goal = client.goals_get(&sid).await.ok().and_then(|v| parse_goal(&v));
+            let _ = tx.send(AppEvent::Goal(goal));
+        });
+    }
+
+    /// 打开 follow 实时流（snapshot 基线 + assistant-stream + 事件增量）。
+    fn start_follow(&mut self) {
+        let Some(sid) = self.current_sid.clone() else { return };
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let cookie = client.current_cookie();
+        let base = self.base_url.clone();
+        let follow_tx = tx.clone();
+        self.bridge.spawn_on(async move {
+            let mux = dsh_client::MuxStreamClient::new(&base, (!cookie.is_empty()).then_some(cookie));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let result = mux
+                .follow_session(&sid, move |value| {
+                    let _ = follow_tx.send(AppEvent::FollowFrame(value));
+                }, shutdown_rx)
+                .await;
+            if let Err(e) = result {
+                let _ = tx.send(AppEvent::Notice(format!("follow 流结束: {e}")));
+            }
+        });
+    }
+
+    /// 发送消息（HTTP prompt；follow 流持续收回复）。
+    fn send_message(&mut self, text: &str) {
+        let Some(sid) = self.current_sid.clone() else {
+            self.notice = "无当前会话".into();
+            return;
+        };
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let text = text.to_string();
+        self.bridge.spawn_on(async move {
+            match client.session_prompt(&sid, &text, "queue").await {
+                Ok(v) => {
+                    let _ = tx.send(AppEvent::Notice(format!(
+                        "已发送（{}）",
+                        v.get("accepted").and_then(|a| a.as_bool()).unwrap_or(false).then_some("已接单").unwrap_or("排队")
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("prompt: {e}")));
+                }
+            }
+        });
+    }
+
+    /// 处理 bridge 事件。
+    fn handle_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::Sessions(items) => self.sessions = items,
+            AppEvent::Goal(g) => self.goal = g,
+            AppEvent::FollowFrame(value) => self.core.apply_frame(&value),
+            AppEvent::Notice(n) => self.notice = n,
+            AppEvent::Error(e) => self.error = e,
+            AppEvent::SessionPicked(sid, cwd, _preset) => {
+                self.current_sid = Some(sid.clone());
+                self.current_cwd = cwd;
+                self.core = Folder::new();
+                self.refresh_goal();
+                self.start_follow();
+            }
+        }
+    }
+
+    /// 切换会话（左栏点击/快捷选择）。
+    fn switch_session(&mut self, sid: &str) {
+        if self.current_sid.as_deref() == Some(sid) {
+            return;
+        }
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let sid = sid.to_string();
+        self.bridge.spawn_on(async move {
+            // open = 从列表确认存在（并获取 cwd/preset）
+            match client.session_list().await {
+                Ok(list) => {
+                    let found = parse_sessions(&list)
+                        .into_iter()
+                        .find(|s| s.session_id == sid);
+                    let _ = tx.send(AppEvent::SessionPicked(
+                        sid.clone(),
+                        found.as_ref().and_then(|s| s.cwd.clone()),
+                        found.as_ref().and_then(|s| s.agent_preset.clone()),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("切换失败: {e}")));
+                }
+            }
+        });
+    }
 }
 
 impl eframe::App for DshApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.bootstrap_done {
+            self.bootstrap_done = true;
+            self.bootstrap_sessions();
+        }
+        for ev in self.bridge.poll() {
+            self.handle_event(ev);
+        }
+        self.draw(ctx);
+        // 流式到达时 bridge.send WakeUp；此处兜底 300ms
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+    }
+}
+
+impl DshApp {
+    fn draw(&mut self, ctx: &egui::Context) {
+        // 顶栏
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("dsh-rust-gui").strong());
                 ui.separator();
-                ui.label(&self.status);
+                if let Some(g) = &self.goal {
+                    ui.label(egui::RichText::new(format!("⚡ {}", ellipsis(&g.objective, 40))).color(egui::Color32::LIGHT_BLUE));
+                    if let Some(r) = g.rounds_started {
+                        ui.label(format!("第{r}轮"));
+                    }
+                } else {
+                    ui.label(egui::RichText::new("（无活动 goal）").weak());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(sid) = &self.current_sid {
+                        ui.label(format!("sess {}…", &sid[..8.min(sid.len())]));
+                    }
+                });
             });
         });
+
+        // 右状态面板
+        egui::SidePanel::right("status").resizable(true).default_width(240.0).show(ctx, |ui| {
+            ui.heading("状态");
+            ui.separator();
+            ui.label(egui::RichText::new("GOAL").weak());
+            match &self.goal {
+                Some(g) => {
+                    ui.label(ellipsis(&g.objective, 40));
+                    if let Some(p) = &g.phase {
+                        ui.label(format!("阶段 {p}"));
+                    }
+                    if let Some(r) = g.rounds_started {
+                        ui.label(format!("第 {r} 轮"));
+                    }
+                }
+                None => { ui.label(egui::RichText::new("（无）").weak()); }
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("子代理").weak());
+            ui.label("（M5 接入 subagent.list）");
+            ui.separator();
+            ui.label(egui::RichText::new("队列").weak());
+            ui.label(format!("{} 条消息", self.core.view().messages.len()));
+        });
+
+        // 左会话栏
         egui::SidePanel::left("sessions").resizable(true).default_width(220.0).show(ctx, |ui| {
             ui.heading("会话");
-            ui.label("（M1 接入 session/list）");
+            ui.separator();
+            let sessions_snapshot: Vec<(String, Option<String>, bool)> = self
+                .sessions
+                .iter()
+                .map(|s| (s.session_id.clone(), s.cwd.clone(), s.running))
+                .collect();
+            for (sid_s, cwd_s, running_s) in &sessions_snapshot {
+                let is_current = self.current_sid.as_deref() == Some(sid_s.as_str());
+                let label = format!(
+                    "{} {} · {}",
+                    if *running_s { "⚡" } else { " " },
+                    cwd_s.as_deref().and_then(|c| c.split('/').next_back()).unwrap_or("?"),
+                    &sid_s[..8.min(sid_s.len())]
+                );
+                let rich = egui::RichText::new(label)
+                    .color(if is_current {
+                        egui::Color32::WHITE
+                    } else if *running_s {
+                        egui::Color32::LIGHT_BLUE
+                    } else {
+                        egui::Color32::GRAY
+                    });
+                if ui.button(rich).clicked() {
+                    let sid = sid_s.clone();
+                    self.switch_session(&sid);
+                    return; // 借用结束（切换后 state 变化下一帧重绘）
+                }
+            }
         });
-        egui::SidePanel::right("status").resizable(true).default_width(260.0).show(ctx, |ui| {
-            ui.heading("状态");
-            ui.label("GOAL：（M1 接入 goals/get）");
-            ui.label("子代理：（M1 接入）");
-        });
+
+        // 中央对话流
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.label("对话流（M4 接入 follow 流式）");
+            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                let view = self.core.view();
+                if view.messages.is_empty() && view.streaming_text.is_empty() {
+                    ui.label(egui::RichText::new("开始对话 — 输入并按 Enter 发送").weak());
+                }
+                for m in &view.messages {
+                    if m.injected {
+                        continue;
+                    }
+                    match m.role.as_str() {
+                        "user" => {
+                            ui.label(egui::RichText::new(format!("> {}", ellipsis(&m.text, 200)))
+                                .background_color(egui::Color32::from_gray(40)));
+                        }
+                        "assistant" => {
+                            ui.label(ellipsis(&m.text, 400));
+                        }
+                        "tool" => {
+                            let name = m.tool_name.as_deref().unwrap_or("?");
+                            let result = m.tool_result.as_deref().unwrap_or("");
+                            ui.collapsing(format!("🔧 {name}"), |ui| {
+                                if let Some(a) = &m.tool_args {
+                                    ui.monospace(ellipsis(a, 200));
+                                }
+                                if !result.is_empty() {
+                                    ui.monospace(ellipsis(result, 300));
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                    ui.add_space(2.0);
+                }
+                if !view.streaming_text.is_empty() {
+                    ui.label(egui::RichText::new(&view.streaming_text).color(egui::Color32::LIGHT_GREEN));
+                }
+            });
         });
+
+        // 底部输入行
         egui::TopBottomPanel::bottom("composer").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(">");
-                ui.add(egui::TextEdit::singleline(&mut self.composer).desired_width(f32::INFINITY));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.composer).desired_width(f32::INFINITY),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.composer.trim().is_empty() {
+                    let text = std::mem::take(&mut self.composer);
+                    self.send_message(&text);
+                }
             });
         });
+
+        // 通知/错误横幅
+        if !self.notice.is_empty() {
+            egui::TopBottomPanel::bottom("notice")
+                .exact_height(24.0)
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(&self.notice).color(egui::Color32::YELLOW));
+                });
+        }
+        if !self.error.is_empty() {
+            egui::TopBottomPanel::bottom("error")
+                .exact_height(24.0)
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(&self.error).color(egui::Color32::RED));
+                });
+        }
+    }
+}
+
+fn ellipsis(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max).collect();
+        format!("{head}…")
     }
 }

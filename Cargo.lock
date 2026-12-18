@@ -562,6 +562,8 @@ dependencies = [
  "dsh-protocol",
  "eframe",
  "egui",
+ "futures-util",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

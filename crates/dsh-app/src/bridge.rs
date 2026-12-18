@@ -1,0 +1,181 @@
+//! dsh-app bridge — tokio runtime 线程与 egui 主线程的事件桥。
+//!
+//! egui 主线程每帧 `poll()` 非阻塞收取 AppEvent；网络动作经 `spawn()` 投到
+//! tokio runtime 执行。channel 容量有限（背压丢弃旧通知类事件，保留数据类）。
+
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::thread::JoinHandle;
+
+/// UI 消费的应用事件。
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    /// 会话清单更新（running 置顶）
+    Sessions(Vec<SessionSummary>),
+    /// 当前会话 goal 更新
+    Goal(Option<GoalSummary>),
+    /// follow 流 value 帧（snapshot/assistant-stream/event，交 core Folder 处理）
+    FollowFrame(serde_json::Value),
+    /// 提示消息（notice）
+    Notice(String),
+    /// 错误横幅
+    Error(String),
+    /// 已选定当前会话（sid, cwd, agentPreset）
+    SessionPicked(String, Option<String>, Option<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub running: bool,
+    pub blank: bool,
+    pub agent_preset: Option<String>,
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalSummary {
+    pub objective: String,
+    pub phase: Option<String>,
+    pub rounds_started: Option<i64>,
+}
+
+/// tokio runtime 桥：持有 runtime 线程与事件通道。
+pub struct RuntimeBridge {
+    runtime: std::sync::Arc<tokio::runtime::Runtime>,
+    events: Receiver<AppEvent>,
+    tx: SyncSender<AppEvent>,
+    _handle: JoinHandle<()>,
+}
+
+impl RuntimeBridge {
+    /// 启动 tokio runtime 线程（worker=2 足够：IO + follow 流）。
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4096);
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime build"),
+        );
+        let rt = runtime.clone();
+        let handle = std::thread::Builder::new()
+            .name("tokio-runtime".into())
+            .spawn(move || rt.block_on(std::future::pending::<()>()))
+            .expect("spawn tokio thread");
+        Self { runtime, events: rx, tx, _handle: handle }
+    }
+
+    /// 把 future 提交 runtime 执行。
+    pub fn spawn_on<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.runtime.spawn(fut);
+    }
+
+    /// 非阻塞获取事件发送端（供 tokio 任务投递）。
+    #[must_use]
+    pub fn sender(&self) -> SyncSender<AppEvent> {
+        self.tx.clone()
+    }
+
+    /// egui 每帧调用：非阻塞收取全部待处理事件。
+    pub fn poll(&self) -> Vec<AppEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            if matches!(ev, AppEvent::Notice(_) | AppEvent::Error(_)) {
+                // notice 类只保留最新一条（防刷屏），其余保留
+                if let Some(last) = out.last_mut() {
+                    if matches!(last, AppEvent::Notice(_) | AppEvent::Error(_)) {
+                        *last = ev;
+                        continue;
+                    }
+                }
+            }
+            out.push(ev);
+        }
+        // TryRecvError::Disconnected 忽略（runtime 关闭时）
+        let _ = self.events.try_recv();
+        out
+    }
+}
+
+/// 会话清单（RPC JSON → 结构化）。
+#[must_use]
+pub fn parse_sessions(value: &serde_json::Value) -> Vec<SessionSummary> {
+    let mut items: Vec<SessionSummary> = value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    Some(SessionSummary {
+                        session_id: s.get("sessionId")?.as_str()?.to_string(),
+                        cwd: s.get("cwd").and_then(serde_json::Value::as_str).map(String::from),
+                        running: s.get("running").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                        blank: s.get("blank").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                        agent_preset: s.get("agentPreset").and_then(serde_json::Value::as_str).map(String::from),
+                        updated_at: s.get("updatedAt").and_then(serde_json::Value::as_u64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // running 置顶 + updatedAt 降序
+    items.sort_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    items
+}
+
+/// goals/get 响应 → GoalSummary。
+#[must_use]
+pub fn parse_goal(value: &serde_json::Value) -> Option<GoalSummary> {
+    let g = value.get("goal").unwrap_or(value);
+    let objective = g.get("objective")?.as_str()?.to_string();
+    Some(GoalSummary {
+        objective,
+        phase: g.get("phase").and_then(serde_json::Value::as_str).map(String::from),
+        rounds_started: g.get("roundsStarted").and_then(serde_json::Value::as_i64),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_sessions_running_first_and_fields() {
+        let v = json!({"items": [
+            {"sessionId": "s1", "cwd": "/a", "running": false, "blank": true, "updatedAt": 1},
+            {"sessionId": "s2", "cwd": "/b", "running": true, "blank": false, "updatedAt": 2, "agentPreset": "ptc"}
+        ]});
+        let items = parse_sessions(&v);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].running, "running 应置顶");
+        assert_eq!(items[0].session_id, "s2");
+        assert_eq!(items[0].agent_preset.as_deref(), Some("ptc"));
+        assert!(items[1].blank);
+    }
+
+    #[test]
+    fn parse_goal_extracts_objective() {
+        let v = json!({"goal": {"objective": "改造", "phase": "active", "roundsStarted": 21}});
+        let g = parse_goal(&v).expect("goal");
+        assert_eq!(g.objective, "改造");
+        assert_eq!(g.rounds_started, Some(21));
+    }
+
+    #[test]
+    fn parse_goal_direct_shape() {
+        let v = json!({"objective": "x", "phase": "p"});
+        let g = parse_goal(&v).expect("goal");
+        assert_eq!(g.objective, "x");
+    }
+}
