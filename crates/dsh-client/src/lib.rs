@@ -292,18 +292,15 @@ impl MuxStreamClient {
     }
 
     fn handshake_request(&self) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, ClientError> {
-        use tokio_tungstenite::tungstenite::handshake::client::generate_key;
-        let mut builder = tokio_tungstenite::tungstenite::http::Request::builder()
-            .method("GET")
-            .uri(self.ws_url())
-            .header("connection", "Upgrade")
-            .header("upgrade", "websocket")
-            .header("sec-websocket-version", "13")
-            .header("sec-websocket-key", generate_key());
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // IntoClientRequest 从 uri 推导 Host/Upgrade/Key 标准头（避免手动 host 头重复）
+        let mut req = self.ws_url().into_client_request().map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let headers = req.headers_mut();
+        // IntoClientRequest 已自动生成 Upgrade/Key/Version 标准头；仅追加 cookie
         if let Some(ck) = &self.cookie {
-            builder = builder.header("cookie", ck);
+            headers.insert("cookie", ck.parse().map_err(|_| ClientError::Protocol("bad cookie".into()))?);
         }
-        builder.body(()).map_err(|e| ClientError::Protocol(e.to_string()))
+        Ok(req)
     }
 
     /// 连接 mux 并打开 `session/follow` 流（snapshot 基线 + assistant-stream + 事件增量）。
@@ -326,11 +323,13 @@ impl MuxStreamClient {
         let req = self.handshake_request()?;
         let (ws, resp) = tokio_tungstenite::connect_async(req)
             .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| ClientError::Transport(format!("connect: {e}")))?;
+        tracing::debug!("mux connected, status={}", resp.status());
         if resp.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED {
             return Err(ClientError::Auth);
         }
         let (mut tx, mut rx) = ws.split();
+        tracing::debug!("mux split ok, sending open frame");
 
         let stream_id = format!("s-tui-{}", uuid_like());
         let open = MuxClientFrame::Open {
@@ -340,7 +339,8 @@ impl MuxStreamClient {
         };
         tx.send(Message::Text(serde_json::to_string(&open).map_err(|e| ClientError::Protocol(e.to_string()))?))
             .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| ClientError::Transport(format!("send open: {e}")))?;
+        tracing::debug!("mux open frame sent");
 
         loop {
             tokio::select! {
@@ -357,13 +357,12 @@ impl MuxStreamClient {
                         Message::Text(text) => {
                             let parsed: serde_json::Value = serde_json::from_str(&text)
                                 .map_err(|e| ClientError::Protocol(e.to_string()))?;
-                            match serde_json::from_value::<MuxServerFrame>(parsed.clone())
-                                .map_err(|e| ClientError::Protocol(e.to_string()))?
-                            {
-                                MuxServerFrame::Item { value, .. } => on_frame(value),
-                                MuxServerFrame::Error { error, .. } => {
+                            match serde_json::from_value::<MuxServerFrame>(parsed.clone()) {
+                                Ok(MuxServerFrame::Item { value, .. }) => on_frame(value),
+                                Ok(MuxServerFrame::Error { error, .. }) => {
                                     return Err(ClientError::Gateway { code: error.code, message: error.message });
                                 }
+                                Err(e) => tracing::debug!("mux frame parse (non-mux frame?): {e}"),
                             }
                         }
                         Message::Ping(p) => { let _ = tx.send(Message::Pong(p)).await; }
