@@ -1,0 +1,248 @@
+//! dsh-client — dsh 0.3 网关客户端（HTTP 网关 + remote.mux WS 流）。
+//!
+//! 安全：cookie 存内存 cookie store；日志不含 secret。
+
+use dsh_protocol::{client_request, follow_open_payload, MuxClientFrame, MuxServerFrame};
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("auth (401)：cookie 失效，需重新领取")]
+    Auth,
+    #[error("protocol: {0}")]
+    Protocol(String),
+    #[error("{code}: {message}")]
+    Gateway { code: String, message: String },
+    #[error("timeout")]
+    Timeout,
+}
+
+/// dsh 网关客户端（HTTP 单请求 + mux 流）。
+///
+/// cookie 自实现（reqwest `cookies` feature 0.12.28 有请求挂死 bug；自管可控）：
+/// `bootstrap()` 的 `set-cookie` 存内存，后续请求带 `cookie` 头。
+pub struct DshGatewayClient {
+    http: reqwest::Client,
+    base_url: String,
+    cookie: std::sync::Mutex<String>,
+}
+
+impl DshGatewayClient {
+    /// 从 base_url 构造（如 `http://192.168.254.193:3080`）。
+    #[must_use]
+    pub fn new(base_url: &str) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest client build");
+        Self { http, base_url: base_url.trim_end_matches('/').to_string(), cookie: std::sync::Mutex::new(String::new()) }
+    }
+
+    /// 引导：GET 首页领取会话 Cookie（dsh web 免 token 机制 = 303+set-cookie，二次访问放行）。
+    ///
+    /// # Errors
+    /// 传输错误。
+    pub async fn bootstrap(&self) -> Result<(), ClientError> {
+        let resp = self.http.get(format!("{}/", self.base_url))
+            .send().await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        self.capture_cookie(&resp);
+        if resp.status().is_server_error() {
+            return Err(ClientError::Transport(format!("bootstrap HTTP {}", resp.status())));
+        }
+        // 303（重定向下发 cookie）跟随一次，确保持有 authority 会话
+        if resp.status() == reqwest::StatusCode::SEE_OTHER {
+            let again = self.http.get(format!("{}/", self.base_url))
+                .send().await
+                .map_err(|e| ClientError::Transport(e.to_string()))?;
+            self.capture_cookie(&again);
+        }
+        Ok(())
+    }
+
+    /// 从响应头提取 `set-cookie`（取 name=value 对，忽略属性）存入内存。
+    fn capture_cookie(&self, resp: &reqwest::Response) {
+        if let Some(v) = resp.headers().get(reqwest::header::SET_COOKIE) {
+            if let Ok(s) = v.to_str() {
+                let pair = s.split(';').next().unwrap_or("").trim();
+                if !pair.is_empty() {
+                    if let Ok(mut ck) = self.cookie.lock() { ck.clear(); ck.push_str(pair); }
+                }
+            }
+        }
+    }
+
+    /// 附上已持有的会话 Cookie（若有）。
+    fn with_cookie(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Ok(ck) = self.cookie.lock() {
+            if !ck.is_empty() { req = req.header("cookie", ck.clone()); }
+        }
+        req
+    }
+
+    /// 一次 unary 网关调用（自动按方法表包 args；跟随 cookie）。
+    ///
+    /// # Errors
+    /// 传输/鉴权/协议/网关错误以 [`ClientError`] 返回。
+    pub async fn call(&self, method: &str, business: serde_json::Value) -> Result<serde_json::Value, ClientError> {
+        let req = client_request(&format!("rpc-{}", uuid_like()), method, business)
+            .ok_or_else(|| ClientError::Protocol(format!("unknown method: {method}")))?;
+        let resp = self.with_cookie(self.http.post(format!("{}/api/{}", self.base_url, req.method)))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(ClientError::Auth);
+        }
+        if !resp.status().is_success() {
+            return Err(ClientError::Transport(format!("HTTP {}", resp.status())));
+        }
+        let body: serde_json::Value = resp.json().await.map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let result = body.get("result").ok_or_else(|| ClientError::Protocol("missing result".into()))?;
+        if result.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let code = result.pointer("/error/code").and_then(serde_json::Value::as_str).unwrap_or("unknown").to_string();
+            let message = result.pointer("/error/message").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            return Err(ClientError::Gateway { code, message });
+        }
+        Ok(result.get("value").cloned().unwrap_or(serde_json::Value::Null))
+    }
+
+    /// session/list（会话清单，含 running 标记）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_list(&self) -> Result<serde_json::Value, ClientError> {
+        self.call("session.list", serde_json::json!({})).await
+    }
+
+    /// goals/get（当前会话 goal；扁平 descriptor）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn goals_get(&self, agent_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("goals.get", serde_json::json!({ "agentId": agent_id })).await
+    }
+
+    /// session/create（cwd/agentPreset/sessionId）。
+    ///
+    /// # Errors
+    /// 见 [`ClientError`]。
+    pub async fn session_create(&self, cwd: &str, agent_preset: &str) -> Result<serde_json::Value, ClientError> {
+        self.call("session.create", serde_json::json!({ "cwd": cwd, "agentPreset": agent_preset })).await
+    }
+}
+
+/// 简易 rpc-id（无随机依赖：纳秒计数足够用于请求/响应配对）。
+fn uuid_like() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+/// mux 流客户端（remote.mux，0.3 流载体）。
+pub struct MuxStreamClient {
+    pub base_url: String,
+    pub cookie: Option<String>,
+}
+
+use futures_util::{SinkExt, StreamExt};
+
+impl MuxStreamClient {
+    #[must_use]
+    pub fn new(base_url: &str, cookie: Option<String>) -> Self {
+        Self { base_url: base_url.trim_end_matches('/').to_string(), cookie }
+    }
+
+    fn ws_url(&self) -> String {
+        format!("{}{}", self.base_url.replace("http://", "ws://").replace("https://", "wss://"), REMOTE_MUX_PATH)
+    }
+
+    fn handshake_request(&self) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, ClientError> {
+        use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+        let mut builder = tokio_tungstenite::tungstenite::http::Request::builder()
+            .method("GET")
+            .uri(self.ws_url())
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", generate_key());
+        if let Some(ck) = &self.cookie {
+            builder = builder.header("cookie", ck);
+        }
+        builder.body(()).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+
+    /// 连接 mux 并打开 `session/follow` 流（snapshot 基线 + assistant-stream + 事件增量）。
+    ///
+    /// 每个服务端 item 的 `value` 交给 `on_frame`；shutdown 变 true 时发 cancel 并退出。
+    ///
+    /// # Errors
+    /// 传输/握手/协议错误。
+    pub async fn follow_session<F>(
+        &self,
+        session_id: &str,
+        mut on_frame: F,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ClientError>
+    where
+        F: FnMut(serde_json::Value) + Send,
+    {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let req = self.handshake_request()?;
+        let (ws, resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        if resp.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED {
+            return Err(ClientError::Auth);
+        }
+        let (mut tx, mut rx) = ws.split();
+
+        let stream_id = format!("s-tui-{}", uuid_like());
+        let open = MuxClientFrame::Open {
+            stream_id: stream_id.clone(),
+            endpoint: "session/follow".into(),
+            payload: follow_open_payload(session_id, true),
+        };
+        tx.send(Message::Text(serde_json::to_string(&open).map_err(|e| ClientError::Protocol(e.to_string()))?))
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    let cancel = MuxClientFrame::Cancel { stream_id: stream_id.clone() };
+                    if let Ok(text) = serde_json::to_string(&cancel) {
+                        let _ = tx.send(Message::Text(text)).await;
+                    }
+                    return Ok(());
+                }
+                frame = rx.next() => {
+                    let Some(msg) = frame else { return Err(ClientError::Transport("mux closed".into())); };
+                    match msg.map_err(|e| ClientError::Transport(e.to_string()))? {
+                        Message::Text(text) => {
+                            let parsed: serde_json::Value = serde_json::from_str(&text)
+                                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+                            match serde_json::from_value::<MuxServerFrame>(parsed.clone())
+                                .map_err(|e| ClientError::Protocol(e.to_string()))?
+                            {
+                                MuxServerFrame::Item { value, .. } => on_frame(value),
+                                MuxServerFrame::Error { error, .. } => {
+                                    return Err(ClientError::Gateway { code: error.code, message: error.message });
+                                }
+                            }
+                        }
+                        Message::Ping(p) => { let _ = tx.send(Message::Pong(p)).await; }
+                        Message::Close(_) => return Ok(()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+const REMOTE_MUX_PATH: &str = "/api/remote.mux";
