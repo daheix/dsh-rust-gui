@@ -224,9 +224,9 @@ impl DshApp {
         self.notice = format!("goal {action} 执行中…");
         self.bridge.spawn_on(async move {
             let result = match action.as_str() {
-                "pause" => client.goals_pause(&sid, &goal_ref, revision).await,
-                "resume" => client.goals_resume(&sid, &goal_ref, revision).await,
-                "clear" => client.goals_clear(&sid, &goal_ref, revision).await,
+                "pause" => client.goals_pause(&sid, &goal_ref_id, goal_rev).await,
+                "resume" => client.goals_resume(&sid, &goal_ref_id, goal_rev).await,
+                "clear" => client.goals_clear(&sid, &goal_ref_id, goal_rev).await,
                 _ => Ok(serde_json::Value::Null),
             };
             let msg = match result {

@@ -21,6 +21,7 @@ async fn goals_pause_resume_on_active_goal_session() {
     assert!(g.is_object(), "pcb3d 会话应有 goal");
 
     let goal_id = g.get("id").and_then(|i| i.as_str()).expect("goal id").to_string();
+    let revision = g.get("revision").and_then(|r| r.as_u64()).unwrap_or(0);
     eprintln!("goal id={goal_id}");
 
     // pause → 验证响应
