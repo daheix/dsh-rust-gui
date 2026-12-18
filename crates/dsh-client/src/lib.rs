@@ -10,6 +10,8 @@ use thiserror::Error;
 pub enum ClientError {
     #[error("transport: {0}")]
     Transport(String),
+    #[error("bridge: {0}")]
+    Bridge(String),
     #[error("auth (401)：cookie 失效，需重新领取")]
     Auth,
     #[error("protocol: {0}")]
@@ -35,6 +37,8 @@ impl DshGatewayClient {
     #[must_use]
     pub fn new(base_url: &str) -> Self {
         let http = reqwest::Client::builder()
+            // 不自动跟随重定向：dsh 免 token 是 303+set-cookie 两跳，自行管理以捕获中间响应头
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client build");
@@ -46,21 +50,33 @@ impl DshGatewayClient {
     /// # Errors
     /// 传输错误。
     pub async fn bootstrap(&self) -> Result<(), ClientError> {
-        let resp = self.http.get(format!("{}/", self.base_url))
+        // 第一跳：303 + set-cookie（LAN 免 token 入口）
+        let first = self.http.get(format!("{}/", self.base_url))
             .send().await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
-        self.capture_cookie(&resp);
-        if resp.status().is_server_error() {
-            return Err(ClientError::Transport(format!("bootstrap HTTP {}", resp.status())));
+        self.capture_cookie(&first);
+        if std::env::var("DSH_DEBUG").is_ok() {
+            let sc: Vec<String> = first.headers().get_all(reqwest::header::SET_COOKIE).iter().map(|h| format!("{h:?}")).collect();
+            eprintln!("[boot] first={} set-cookie={sc:?}", first.status());
         }
-        // 303（重定向下发 cookie）跟随一次，确保持有 authority 会话
-        if resp.status() == reqwest::StatusCode::SEE_OTHER {
-            let again = self.http.get(format!("{}/", self.base_url))
-                .send().await
-                .map_err(|e| ClientError::Transport(e.to_string()))?;
-            self.capture_cookie(&again);
+        if first.status().is_server_error() {
+            return Err(ClientError::Transport(format!("bootstrap HTTP {}", first.status())));
+        }
+        // 第二跳：带 cookie 再访问，确认 authority 会话生效（200 或继续 303→再抓一次）
+        let second = self.with_cookie(self.http.get(format!("{}/", self.base_url)))
+            .send().await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        self.capture_cookie(&second);
+        if std::env::var("DSH_DEBUG").is_ok() {
+            let sc: Vec<String> = second.headers().get_all(reqwest::header::SET_COOKIE).iter().map(|h| format!("{h:?}")).collect();
+            eprintln!("[boot] second={} set-cookie={sc:?}", second.status());
         }
         Ok(())
+    }
+
+    /// 当前持有的会话 Cookie（mux 握手用；空串=未引导）。
+    pub fn current_cookie(&self) -> String {
+        self.cookie.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
     /// 从响应头提取 `set-cookie`（取 name=value 对，忽略属性）存入内存。
@@ -94,7 +110,7 @@ impl DshGatewayClient {
             .json(&req)
             .send()
             .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+            .map_err(|e| ClientError::Bridge(format!("{e:?}")))?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(ClientError::Auth);
         }

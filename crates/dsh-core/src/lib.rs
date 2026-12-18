@@ -1,18 +1,268 @@
-//! dsh-core — 会话状态机/事件折叠/投影/裁剪（纯逻辑，零 IO）。
+//! dsh-core — 会话状态机/事件折叠/投影/裁剪（纯逻辑，零 IO，全可测）。
+//!
+//! 输入：dsh 0.3 会话事件（session/events 分页 + follow 流增量）。
+//! 输出：ConversationView（消息列表/流式草稿/回合状态/HUD 数据）。
+//! 内存纪律：折叠消息上限 `MAX_FOLDED_MESSAGES`，超限丢弃最旧（环形语义）。
 
-/// 折叠后的会话视图（M3 实现 0.3 事件→视图模型）。
+use serde_json::Value;
+
+/// 折叠消息上限（内存纪律：长会话防膨胀，对照 web host 3GB 教训）。
+pub const MAX_FOLDED_MESSAGES: usize = 5000;
+
+/// 折叠后的会话视图（egui 渲染消费）。
 #[derive(Debug, Default, Clone)]
 pub struct ConversationView {
     pub messages: Vec<MessageView>,
+    /// 流式草稿（assistant 未落定文本，逐 chunk 累积）
     pub streaming_text: String,
+    /// 当前回合是否进行中
     pub running: bool,
+    /// 最近 turn/end 的 seq（判据：只认越过基线的新 turn/end）
+    pub last_turn_end_seq: Option<i64>,
+    /// 最新模型名（request/header 事件）
+    pub model: Option<String>,
+    /// 最新上下文窗（request/context 事件）
+    pub context_window: Option<u64>,
+    /// 事件游标（follow 分页用）
+    pub cursor: i64,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct MessageView {
+    pub seq: i64,
     pub role: String,
     pub text: String,
+    /// 工具调用名（tool/call 消息）
+    pub tool_name: Option<String>,
+    /// 工具参数摘要（tool/call）
+    pub tool_args: Option<String>,
+    /// 工具结果文本（tool/result）
+    pub tool_result: Option<String>,
+    /// 注入上下文（弱化显示）
+    pub injected: bool,
 }
 
-/// 事件裁剪上限（内存纪律：长会话防膨胀）。
-pub const MAX_FOLDED_MESSAGES: usize = 5000;
+/// 折叠器：吃 0.3 事件，产出视图。
+#[derive(Debug, Default)]
+pub struct Folder {
+    view: ConversationView,
+    /// 流式块缓冲（index → {type,text}，对齐 web 端 #applyChunk 语义）
+    draft_blocks: std::collections::BTreeMap<i64, serde_json::Value>,
+}
+
+impl Folder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前视图快照。
+    #[must_use]
+    pub fn view(&self) -> &ConversationView {
+        &self.view
+    }
+
+    /// 应用一个 0.3 会话事件（来自 session/events 分页或 follow 流增量）。
+    pub fn apply_event(&mut self, event: &Value) {
+        let etype = event.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+        let seq = event.get("seq").and_then(Value::as_i64).unwrap_or_else(|| {
+            self.view.cursor
+        });
+        if seq > self.view.cursor {
+            self.view.cursor = seq;
+        }
+        let data = event.get("data").cloned().unwrap_or(Value::Null);
+
+        match etype.as_str() {
+            "turn/start" => {
+                self.view.running = true;
+            }
+            "turn/end" => {
+                self.view.running = false;
+                self.view.last_turn_end_seq = Some(seq);
+                self.view.streaming_text.clear();
+                self.draft_blocks.clear();
+            }
+            "request/header" => {
+                if let Some(m) = data.pointer("/message/model/id").and_then(Value::as_str) {
+                    self.view.model = Some(m.to_string());
+                }
+            }
+            "request/context" => {
+                if let Some(w) = data.pointer("/contextWindow").and_then(Value::as_u64) {
+                    self.view.context_window = Some(w);
+                }
+            }
+            "user/message" | "assistant/message" => {
+                let role = if etype == "user/message" { "user" } else { "assistant" }.to_string();
+                let text = extract_text(&data);
+                self.push_message(MessageView {
+                    seq,
+                    role,
+                    text,
+                    ..MessageView::default()
+                });
+            }
+            "tool/call" => {
+                let name = data
+                    .pointer("/message/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string();
+                let args = data
+                    .pointer("/message/arguments")
+                    .map(|a| a.to_string())
+                    .unwrap_or_default();
+                self.push_message(MessageView {
+                    seq,
+                    role: "tool".into(),
+                    text: String::new(),
+                    tool_name: Some(name),
+                    tool_args: Some(args),
+                    tool_result: None,
+                    injected: false,
+                });
+            }
+            "tool/result" => {
+                // 结果归属最近一条 tool/call（同 seq 邻域）
+                let result_text = extract_text(&data);
+                if let Some(last) = self.view.messages.iter_mut().rev().find(|m| m.role == "tool") {
+                    last.tool_result = Some(result_text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 应用 assistant 流式 chunk（follow 流的 assistant-stream 帧）。
+    /// chunk 形态与 web 端 #applyChunk 同构：block-start/text-delta/reasoning-delta/tool-call-delta/block-end。
+    pub fn apply_chunk(&mut self, chunk: &Value) {
+        // 兼容两种形态：wire 帧 {type:"chunk", chunk:{...}} 与裸内层 {...}
+        let inner = match chunk.get("chunk") {
+            Some(v) if v.is_object() => v.clone(),
+            _ => chunk.clone(),
+        };
+        let ctype = inner.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+        let index = inner.get("index").and_then(Value::as_i64).unwrap_or(0);
+        match ctype.as_str() {
+            "block-start" => {
+                let block_type = chunk.get("blockType").and_then(Value::as_str).unwrap_or("text").to_string();
+                self.draft_blocks.insert(index, serde_json::json!({ "type": block_type, "text": "" }));
+            }
+            "text-delta" | "reasoning-delta" => {
+                let delta = inner.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                let entry = self.draft_blocks.entry(index).or_insert_with(|| serde_json::json!({ "type": "text", "text": "" }));
+                let cur = entry.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                entry["text"] = serde_json::Value::String(cur + &delta);
+            }
+            "block-end" => {}
+            "tool-call-delta" => {
+                let entry = self.draft_blocks.entry(index).or_insert_with(|| serde_json::json!({ "type": "tool-call", "text": "" }));
+                if let Some(name) = inner.get("name").and_then(Value::as_str) {
+                    entry["name"] = serde_json::Value::String(name.to_string());
+                }
+                if let Some(args_delta) = inner.get("argumentsDelta").and_then(Value::as_str) {
+                    let cur = entry.get("arguments").and_then(Value::as_str).unwrap_or("").to_string();
+                    entry["arguments"] = serde_json::Value::String(cur + args_delta);
+                }
+            }
+            "finish" => {}
+            _ => {}
+        }
+        self.view.streaming_text = self.draft_text();
+        self.view.running = true;
+    }
+
+    /// 流式草稿正文（按 block 顺序拼接文本块）。
+    #[must_use]
+    pub fn draft_text(&self) -> String {
+        self.draft_blocks
+            .values()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn push_message(&mut self, msg: MessageView) {
+        self.view.messages.push(msg);
+        if self.view.messages.len() > MAX_FOLDED_MESSAGES {
+            let excess = self.view.messages.len() - MAX_FOLDED_MESSAGES;
+            self.view.messages.drain(0..excess);
+        }
+    }
+}
+
+/// 从消息 data 提取纯文本（content[].type=="text" 拼接；弱化注入上下文）。
+#[must_use]
+fn extract_text(data: &Value) -> String {
+    let content = data.pointer("/message/content").or_else(|| data.get("content"));
+    match content {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn turn_lifecycle_and_messages() {
+        let mut f = Folder::new();
+        f.apply_event(&json!({"type":"turn/start","seq":1,"data":{}}));
+        assert!(f.view().running);
+        f.apply_event(&json!({"type":"user/message","seq":2,"data":{"message":{"content":[{"type":"text","text":"你好"}]}}}));
+        f.apply_event(&json!({"type":"assistant/message","seq":3,"data":{"message":{"content":[{"type":"text","text":"正常"}]}}}));
+        f.apply_event(&json!({"type":"turn/end","seq":4,"data":{}}));
+        let v = f.view();
+        assert!(!v.running);
+        assert_eq!(v.last_turn_end_seq, Some(4));
+        assert_eq!(v.messages.len(), 2);
+        assert_eq!(v.messages[0].text, "你好");
+        assert_eq!(v.messages[1].text, "正常");
+    }
+
+    #[test]
+    fn streaming_chunks_accumulate_into_draft() {
+        let mut f = Folder::new();
+        f.apply_chunk(&json!({"type":"block-start","index":0,"blockType":"text"}));
+        f.apply_chunk(&json!({"type":"chunk","index":0,"chunk":{"type":"text-delta","text":"流式"}}));
+        assert_eq!(f.draft_text(), "流式");
+        f.apply_chunk(&json!({"type":"chunk","index":0,"chunk":{"type":"text-delta","text":"回复"}}));
+        assert_eq!(f.draft_text(), "流式回复");
+    }
+
+    #[test]
+    fn message_cap_enforces_memory_discipline() {
+        let mut f = Folder::new();
+        for i in 0..(MAX_FOLDED_MESSAGES + 100) {
+            f.apply_event(&json!({"type":"user/message","seq":i,"data":{"message":{"content":[{"type":"text","text":i.to_string()}]}}}));
+        }
+        assert_eq!(f.view().messages.len(), MAX_FOLDED_MESSAGES, "超限应裁剪最旧");
+    }
+
+    #[test]
+    fn tool_call_result_pairing() {
+        let mut f = Folder::new();
+        f.apply_event(&json!({"type":"tool/call","seq":10,"data":{"message":{"name":"bash","arguments":"{\"cmd\":\"ls\"}"}}}));
+        f.apply_event(&json!({"type":"tool/result","seq":11,"data":{"message":{"content":[{"type":"text","text":"file1"}]}}}));
+        let v = f.view();
+        assert_eq!(v.messages[0].tool_name.as_deref(), Some("bash"));
+        assert_eq!(v.messages[0].tool_result.as_deref(), Some("file1"));
+    }
+
+    #[test]
+    fn model_and_context_from_header_events() {
+        let mut f = Folder::new();
+        f.apply_event(&json!({"type":"request/header","seq":1,"data":{"message":{"model":{"id":"glm-5"}}}}));
+        f.apply_event(&json!({"type":"request/context","seq":2,"data":{"contextWindow":1000000}}));
+        assert_eq!(f.view().model.as_deref(), Some("glm-5"));
+        assert_eq!(f.view().context_window, Some(1000000));
+    }
+}
