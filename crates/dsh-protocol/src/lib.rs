@@ -80,11 +80,13 @@ pub enum MuxServerFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MuxClientFrame {
     Open {
+        #[serde(rename = "streamId")]
         stream_id: String,
         endpoint: String,
         payload: RequestPayload,
     },
     Cancel {
+        #[serde(rename = "streamId")]
         stream_id: String,
     },
 }

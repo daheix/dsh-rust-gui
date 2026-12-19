@@ -33,6 +33,17 @@ pub enum AppEvent {
     ConnDown(String),
     /// host 连接恢复
     ConnOk,
+    /// workspace 树基线（mux workspace/follow 首帧）
+    Workspaces(Vec<WorkspaceSummary>, Vec<String>, Vec<String>),
+}
+
+/// 工作区摘要（workspace/follow baseline 条目）。
+#[derive(Debug, Clone)]
+pub struct WorkspaceSummary {
+    pub workspace_id: String,
+    pub path: String,
+    pub title: String,
+    pub session_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +277,59 @@ pub fn parse_jobs(value: &serde_json::Value) -> Vec<JobSummary> {
         .collect()
 }
 
+/// workspace/follow baseline 帧 → (工作区清单, 归档会话 id, 置顶会话 id)。
+#[must_use]
+pub fn parse_workspace_baseline(
+    value: &serde_json::Value,
+) -> (Vec<WorkspaceSummary>, Vec<String>, Vec<String>) {
+    let v = value.get("value").unwrap_or(value);
+    let items = v
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|w| {
+                    Some(WorkspaceSummary {
+                        workspace_id: w.get("workspaceId")?.as_str()?.to_string(),
+                        path: w
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("?")
+                            .to_string(),
+                        title: w
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("?")
+                            .to_string(),
+                        session_ids: w
+                            .get("sessionIds")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|s| {
+                                s.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ids = |k: &str| {
+        v.get(k)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (items, ids("archivedSessionIds"), ids("pinnedSessionIds"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +398,30 @@ mod tests {
         assert_eq!(jobs[0].job_id, "j1");
         assert_eq!(jobs[0].kind.as_deref(), Some("goal-round"));
         assert_eq!(jobs[1].state.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn parse_workspace_baseline_items() {
+        let v = json!({"type": "baseline", "value": {
+            "items": [
+                {"workspaceId": "w1", "path": "/home/wsc/wsc/sci", "title": "sci", "sessionIds": ["s1", "s2"], "createdAt": "x", "updatedAt": "y"},
+                {"workspaceId": "w2", "path": "/a", "title": "a", "sessionIds": []}
+            ],
+            "archivedSessionIds": ["s9"],
+            "pinnedSessionIds": ["s1"]
+        }});
+        let (items, archived, pinned) = parse_workspace_baseline(&v);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "sci");
+        assert_eq!(items[0].session_ids.len(), 2);
+        assert_eq!(archived, vec!["s9"]);
+        assert_eq!(pinned, vec!["s1"]);
+    }
+
+    #[test]
+    fn parse_workspace_baseline_direct_value() {
+        let v = json!({"items": [], "archivedSessionIds": [], "pinnedSessionIds": []});
+        let (items, _, _) = parse_workspace_baseline(&v);
+        assert!(items.is_empty());
     }
 }

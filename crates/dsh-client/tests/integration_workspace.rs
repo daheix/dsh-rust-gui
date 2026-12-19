@@ -19,7 +19,7 @@ async fn workspace_follow_baseline() {
     let got = std::sync::Arc::new(tokio::sync::Mutex::new(None::<serde_json::Value>));
     let got2 = got.clone();
     let handle = tokio::spawn(async move {
-        let _ = m
+        let r = m
             .workspace_follow_baseline(move |v| {
                 if let Ok(mut g) = got2.try_lock() {
                     if g.is_none() {
@@ -28,6 +28,7 @@ async fn workspace_follow_baseline() {
                 }
             }, shutdown_rx)
             .await;
+        eprintln!("follow result: {:?}", r.as_ref().map(|_| "ok").map_err(|e| e.to_string()));
     });
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     shutdown_tx.send_replace(true);

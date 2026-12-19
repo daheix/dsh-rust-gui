@@ -5,7 +5,7 @@
 
 mod bridge;
 
-use bridge::{parse_goal, parse_jobs, parse_sessions, parse_skills, AppEvent, RuntimeBridge};
+use bridge::{parse_goal, parse_jobs, parse_sessions, parse_skills, parse_workspace_baseline, AppEvent, RuntimeBridge};
 use dsh_client::DshGatewayClient;
 use dsh_core::{Folder};
 use eframe::egui;
@@ -87,6 +87,10 @@ struct DshApp {
     skills: Vec<bridge::SkillSummary>,
     /// 任务清单（右栏 JOBS 面板）
     jobs: Vec<bridge::JobSummary>,
+    /// 工作区树（右栏 WORKSPACE 面板，mux baseline）
+    workspaces: Vec<bridge::WorkspaceSummary>,
+    archived_count: usize,
+    pinned_count: usize,
     /// job 操作进行中（防重复点击）
     job_action_busy: bool,
 }
@@ -114,6 +118,9 @@ impl Default for DshApp {
             skills: Vec::new(),
             jobs: Vec::new(),
             job_action_busy: false,
+            workspaces: Vec::new(),
+            archived_count: 0,
+            pinned_count: 0,
         }
     }
 }
@@ -123,6 +130,7 @@ impl DshApp {
     fn bootstrap_sessions(&mut self) {
         let tx = self.bridge.sender();
         let client = Arc::clone(&self.client);
+        let base_url = self.base_url.clone();
         self.bridge.spawn_on(async move {
             match client.session_list().await {
                 Ok(v) => {
@@ -167,6 +175,37 @@ impl DshApp {
                     .unwrap_or_default();
                 let _ = jb_tx.send(AppEvent::Jobs(items));
             });
+            // workspace 树（mux baseline，只读快照；失败容错为空）
+            {
+                let ws_tx = tx.clone();
+                let cookie = client.cookie_header();
+                let url = base_url.clone();
+                tokio::spawn(async move {
+                    let m = dsh_client::MuxStreamClient::new(&url, cookie);
+                    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                    let got = std::sync::Arc::new(tokio::sync::Mutex::new(None::<serde_json::Value>));
+                    let got2 = got.clone();
+                    let handle = tokio::spawn(async move {
+                        let _ = m
+                            .workspace_follow_baseline(move |v| {
+                                if let Ok(mut g) = got2.try_lock() {
+                                    if g.is_none() {
+                                        *g = Some(v);
+                                    }
+                                }
+                            }, shutdown_rx)
+                            .await;
+                    });
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    shutdown_tx.send_replace(true);
+                    let _ = handle.await;
+                    let snapshot = got.lock().await.clone();
+                    if let Some(v) = snapshot {
+                        let (items, archived, pinned) = parse_workspace_baseline(&v);
+                        let _ = ws_tx.send(AppEvent::Workspaces(items, archived, pinned));
+                    }
+                });
+            }
         });
     }
 
@@ -268,6 +307,11 @@ impl DshApp {
             AppEvent::JobActionDone(msg) => {
                 self.notice = msg;
                 self.job_action_busy = false;
+            }
+            AppEvent::Workspaces(items, archived, pinned) => {
+                self.workspaces = items;
+                self.archived_count = archived.len();
+                self.pinned_count = pinned.len();
             }
             AppEvent::SessionPicked(sid, cwd, _preset) => {
                 self.current_sid = Some(sid.clone());
@@ -568,6 +612,40 @@ impl DshApp {
                 ui.separator();
                 ui.label(egui::RichText::new("队列").weak());
                 ui.label(format!("{} 条消息", self.core.view().messages.len()));
+
+                // WORKSPACE 面板（M5）：mux baseline 快照
+                ui.separator();
+                ui.label(egui::RichText::new("WORKSPACE").weak());
+                for w in &self.workspaces {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "▾ {} · {} 会话",
+                                ellipsis(&w.title, 14),
+                                w.session_ids.len()
+                            ))
+                            .color(egui::Color32::from_rgb(160, 200, 255)),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(ellipsis(&w.path, 30))
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                }
+                if self.workspaces.is_empty() {
+                    ui.label(egui::RichText::new("（无工作区）").weak());
+                }
+                if self.archived_count > 0 || self.pinned_count > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "归档 {} · 置顶 {}",
+                            self.archived_count, self.pinned_count
+                        ))
+                        .small()
+                        .color(egui::Color32::GRAY),
+                    );
+                }
 
                 // SKILLS 面板（M5）：清单 + load/unload
                 ui.separator();
