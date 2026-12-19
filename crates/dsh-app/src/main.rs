@@ -71,6 +71,14 @@ fn main() -> eframe::Result {
     )
 }
 
+/// 中栏视图模式（对齐 web 顶部标签：对话/轨迹/上下文）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ViewMode {
+    Chat,
+    Trajectory,
+    Context,
+}
+
 /// 连接状态（host 不可达时显示明确状态页，而非空白骨架）。
 #[derive(Debug, Clone)]
 enum ConnState {
@@ -121,6 +129,8 @@ struct DshApp {
     events_started: bool,
     /// 打开的会话 tab（sid 列表，顺序即 tab 顺序）
     open_tabs: Vec<String>,
+    /// 中栏视图（对话/轨迹/上下文）
+    view_mode: ViewMode,
     archived_count: usize,
     pinned_count: usize,
     /// job 操作进行中（防重复点击）
@@ -157,6 +167,7 @@ impl Default for DshApp {
             remote_approvals: Vec::new(),
             events_started: false,
             open_tabs: Vec::new(),
+            view_mode: ViewMode::Chat,
         }
     }
 }
@@ -1047,8 +1058,89 @@ impl DshApp {
                 }
             });
 
-        // 中央对话流
+        // 中央面板：视图标签（对话/轨迹/上下文，对齐 web 顶部）+ 内容分流
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let mode = self.view_mode;
+                for (m, label) in [
+                    (ViewMode::Chat, "对话"),
+                    (ViewMode::Trajectory, "轨迹"),
+                    (ViewMode::Context, "上下文"),
+                ] {
+                    if ui
+                        .add(egui::SelectableLabel::new(
+                            mode == m,
+                            egui::RichText::new(label).size(13.0),
+                        ))
+                        .clicked()
+                    {
+                        self.view_mode = m;
+                    }
+                }
+                ui.separator();
+                if let Some(mo) = &self.core.view().model {
+                    ui.label(
+                        egui::RichText::new(ellipsis(mo, 30))
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                }
+            });
+            ui.separator();
+            // 非对话视图：独立渲染区（不与消息流混排）
+            if self.view_mode != ViewMode::Chat {
+                if self.view_mode == ViewMode::Trajectory {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let view = self.core.view();
+                        let mut tools = 0;
+                        for m in &view.messages {
+                            if m.role != "tool" {
+                                continue;
+                            }
+                            tools += 1;
+                            let name = m.tool_name.as_deref().unwrap_or("?");
+                            ui.collapsing(
+                                egui::RichText::new(format!(
+                                    "#{tools} 🔧 {}",
+                                    ellipsis(name, 36)
+                                ))
+                                .color(egui::Color32::from_rgb(150, 200, 255)),
+                                |ui| {
+                                    if let Some(a) = &m.tool_args {
+                                        ui.monospace(ellipsis(a, 400));
+                                    }
+                                    if let Some(r) = &m.tool_result {
+                                        ui.monospace(ellipsis(r, 400));
+                                    }
+                                },
+                            );
+                        }
+                        if tools == 0 {
+                            ui.label(egui::RichText::new("（本会话暂无工具调用记录）").weak());
+                        }
+                    });
+                } else {
+                    // 上下文视图
+                    let view = self.core.view();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("上下文窗口").weak());
+                    ui.label(format!(
+                        "窗口: {}",
+                        view.context_window
+                            .map(|w| format!("{w} tokens"))
+                            .unwrap_or_else(|| "（无 request/context 事件）".into())
+                    ));
+                    ui.label(format!("模型: {}", view.model.as_deref().unwrap_or("（未知）")));
+                    ui.label(format!("事件游标: {}", view.cursor));
+                    ui.label(format!(
+                        "折叠消息: {} 条 | 流式草稿: {} 字",
+                        view.messages.len(),
+                        view.streaming_text.len()
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("说明：compaction 压缩后 request/context 会刷新窗口值；手动 /compact（web 端）可回收旧历史 tokens。").small().color(egui::Color32::GRAY));
+                }
+            } else {
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
@@ -1093,6 +1185,7 @@ impl DshApp {
                         );
                     }
                 });
+            } // else: Chat 分支闭合
         });
 
         // 底部输入行
