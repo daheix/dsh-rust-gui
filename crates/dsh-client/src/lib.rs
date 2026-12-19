@@ -53,6 +53,14 @@ impl DshGatewayClient {
     ///
     /// # Errors
     /// 传输错误。
+    /// 当前 cookie（mux 流客户端构造用；内存 store，日志不含 secret）。
+    #[must_use]
+    pub fn cookie_header(&self) -> Option<String> {
+        let c = self.cookie.lock().ok()?;
+        let s = c.trim();
+        if s.is_empty() { None } else { Some(s.to_string()) }
+    }
+
     pub async fn bootstrap(&self) -> Result<(), ClientError> {
         // 第一跳：303 + set-cookie（LAN 免 token 入口）
         let first = self
@@ -340,14 +348,6 @@ impl DshGatewayClient {
     ///
     /// # Errors
     /// 见 [`ClientError`]。
-    pub async fn workspace_list(&self) -> Result<serde_json::Value, ClientError> {
-        self.call("workspace.list", serde_json::json!({})).await
-    }
-
-    /// skills/list。
-    ///
-    /// # Errors
-    /// 见 [`ClientError`]。
     pub async fn skills_list(&self) -> Result<serde_json::Value, ClientError> {
         self.call("skills.list", serde_json::json!({})).await
     }
@@ -358,14 +358,6 @@ impl DshGatewayClient {
     /// 见 [`ClientError`]。
     pub async fn workspace_create(&self, name: &str) -> Result<serde_json::Value, ClientError> {
         self.call("workspace.create", serde_json::json!({ "name": name })).await
-    }
-
-    /// workspace/pick（切换工作区）。
-    ///
-    /// # Errors
-    /// 见 [`ClientError`]。
-    pub async fn workspace_pick(&self, workspace_id: &str) -> Result<serde_json::Value, ClientError> {
-        self.call("workspace.pick", serde_json::json!({ "workspaceId": workspace_id })).await
     }
 
     /// workspace/archiveSession（归档会话）。
@@ -571,6 +563,73 @@ impl MuxStreamClient {
             }
         }
     }
+    /// workspace/follow mux 流（0.3 stream 载体）：baseline + 增量帧交 `on_frame`。
+    /// 首帧即完整 Workspace 树快照 `{type:"baseline", value:{items, archivedSessionIds, pinnedSessionIds}}`。
+    ///
+    /// # Errors
+    /// 传输/握手/协议错误。
+    pub async fn workspace_follow_baseline<F>(
+        &self,
+        mut on_frame: F,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ClientError>
+    where
+        F: FnMut(serde_json::Value) + Send,
+    {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let req = self.handshake_request()?;
+        let (ws, resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| ClientError::Transport(format!("connect: {e}")))?;
+        if resp.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED {
+            return Err(ClientError::Auth);
+        }
+        let (mut tx, mut rx) = ws.split();
+
+        let stream_id = format!("s-ws-{}", uuid_like());
+        let open = MuxClientFrame::Open {
+            stream_id: stream_id.clone(),
+            endpoint: "workspace/follow".into(),
+            payload: dsh_protocol::workspace_follow_open_payload(),
+        };
+        tx.send(Message::Text(
+            serde_json::to_string(&open).map_err(|e| ClientError::Protocol(e.to_string()))?,
+        ))
+        .await
+        .map_err(|e| ClientError::Transport(format!("send open: {e}")))?;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    let cancel = MuxClientFrame::Cancel { stream_id: stream_id.clone() };
+                    if let Ok(text) = serde_json::to_string(&cancel) {
+                        let _ = tx.send(Message::Text(text)).await;
+                    }
+                    return Ok(());
+                }
+                frame = rx.next() => {
+                    let Some(msg) = frame else { return Err(ClientError::Transport("mux closed".into())); };
+                    match msg.map_err(|e| ClientError::Transport(e.to_string()))? {
+                        Message::Text(text) => {
+                            let parsed: serde_json::Value = serde_json::from_str(&text)
+                                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+                            match serde_json::from_value::<MuxServerFrame>(parsed.clone()) {
+                                Ok(MuxServerFrame::Item { value, .. }) => on_frame(value),
+                                Ok(_) => {}
+                                Err(_) => {
+                                    // 非 mux 帧（如 server-response 错误）也交给回调观察
+                                    on_frame(parsed);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 const REMOTE_MUX_PATH: &str = "/api/remote.mux";

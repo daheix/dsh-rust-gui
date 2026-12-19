@@ -7,7 +7,7 @@ mod bridge;
 
 use bridge::{parse_goal, parse_jobs, parse_sessions, parse_skills, AppEvent, RuntimeBridge};
 use dsh_client::DshGatewayClient;
-use dsh_core::{ConversationView, Folder};
+use dsh_core::{Folder};
 use eframe::egui;
 use std::sync::Arc;
 
@@ -26,8 +26,33 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "dsh-rust-gui",
         options,
-        Box::new(|_cc| Ok(Box::new(DshApp::default()))),
+        Box::new(|cc| {
+            // 深色主题（对齐 web 观感）：深底、浅字、蓝色选中
+            let ctx = &cc.egui_ctx;
+            let mut style = (*ctx.style()).clone();
+            let v = &mut style.visuals;
+            *v = egui::Visuals::dark();
+            v.panel_fill = egui::Color32::from_rgb(24, 26, 31);
+            v.window_fill = egui::Color32::from_rgb(28, 30, 36);
+            v.extreme_bg_color = egui::Color32::from_rgb(16, 17, 20);
+            v.faint_bg_color = egui::Color32::from_rgb(32, 35, 42);
+            v.selection.bg_fill = egui::Color32::from_rgb(38, 79, 120);
+            v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 156, 238));
+            v.override_text_color = Some(egui::Color32::from_rgb(212, 217, 226));
+            v.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+            style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+            ctx.set_style(style);
+            Ok(Box::new(DshApp::default()))
+        }),
     )
+}
+
+/// 连接状态（host 不可达时显示明确状态页，而非空白骨架）。
+#[derive(Debug, Clone)]
+enum ConnState {
+    Connecting,
+    Ok,
+    Down(String),
 }
 
 /// 应用状态（egui 侧持有；数据由 bridge 事件驱动更新）。
@@ -35,6 +60,10 @@ struct DshApp {
     bridge: RuntimeBridge,
     client: Arc<DshGatewayClient>,
     base_url: String,
+    /// 连接状态（Down 时中央显示状态页 + 3s 自动重试）
+    conn: ConnState,
+    /// 上次尝试连接的时刻（自动重试节流）
+    last_conn_try: std::time::Instant,
     /// 会话清单（左栏）
     sessions: Vec<bridge::SessionSummary>,
     /// 当前会话 id
@@ -70,6 +99,8 @@ impl Default for DshApp {
             bridge: RuntimeBridge::new(),
             client,
             base_url,
+            conn: ConnState::Connecting,
+            last_conn_try: std::time::Instant::now(),
             sessions: Vec::new(),
             current_sid: None,
             current_cwd: None,
@@ -101,6 +132,7 @@ impl DshApp {
                         .find(|s| s.running && !s.blank)
                         .or_else(|| items.iter().find(|s| !s.blank))
                         .cloned();
+                    let _ = tx.send(AppEvent::ConnOk);
                     let _ = tx.send(AppEvent::Sessions(items));
                     if let Some(p) = pick {
                         let _ = tx.send(AppEvent::SessionPicked(
@@ -111,7 +143,7 @@ impl DshApp {
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::Error(format!("session/list: {e}")));
+                    let _ = tx.send(AppEvent::ConnDown(format!("session/list: {e}")));
                 }
             }
             // skills/jobs 并行拉取（端点不可用/部署未开放时容错清空，不刷错误横幅）
@@ -222,6 +254,15 @@ impl DshApp {
                 self.refresh_goal();
             }
             AppEvent::Error(e) => self.error = e,
+            AppEvent::ConnDown(e) => {
+                self.conn = ConnState::Down(e);
+            }
+            AppEvent::ConnOk => {
+                if matches!(self.conn, ConnState::Connecting | ConnState::Down(_)) {
+                    self.conn = ConnState::Ok;
+                }
+                self.error.clear();
+            }
             AppEvent::Skills(items) => self.skills = items,
             AppEvent::Jobs(items) => self.jobs = items,
             AppEvent::JobActionDone(msg) => {
@@ -248,7 +289,7 @@ impl DshApp {
             return;
         }
         // goal_ref 从 goals/get 的响应 id 字段取（App state 缓存）
-        let Some(goal_ref) = self.goal.as_ref().and_then(|g| g.goal_id.clone()) else {
+        if self.goal.as_ref().and_then(|g| g.goal_id.clone()).is_none() {
             self.notice = "无 goal 可操作".into();
             return;
         };
@@ -360,8 +401,57 @@ impl eframe::App for DshApp {
             self.bootstrap_done = true;
             self.bootstrap_sessions();
         }
+        // Down 状态：3 秒自动重连（节流）
+        if matches!(self.conn, ConnState::Down(_)) {
+            if self.last_conn_try.elapsed() > std::time::Duration::from_secs(3) {
+                self.last_conn_try = std::time::Instant::now();
+                self.bootstrap_sessions();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         for ev in self.bridge.poll() {
             self.handle_event(ev);
+        }
+        // 连接失败：中央状态页（明确告知，不再显示空白骨架）
+        if let ConnState::Down(err) = self.conn.clone() {
+            let mut retry_now = false;
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.label(
+                        egui::RichText::new("● 无法连接 dsh host")
+                            .size(22.0)
+                            .color(egui::Color32::from_rgb(240, 100, 100)),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(&self.base_url)
+                            .size(14.0)
+                            .color(egui::Color32::GRAY),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(ellipsis(&err, 90))
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(160, 160, 160)),
+                    );
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new("3 秒后自动重试…（host 恢复后界面自动填充）")
+                            .color(egui::Color32::GRAY),
+                    );
+                    if ui.button("立即重试").clicked() {
+                        retry_now = true;
+                    }
+                });
+            });
+            if retry_now {
+                self.last_conn_try = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(4))
+                    .unwrap_or_else(std::time::Instant::now);
+                self.bootstrap_sessions();
+            }
+            return;
         }
         self.draw(ctx);
         // 流式到达时 bridge.send WakeUp；此处兜底 300ms
@@ -388,6 +478,16 @@ impl DshApp {
                     ui.label(egui::RichText::new("（无活动 goal）").weak());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 连接状态指示
+                    let (dot, dot_color) = match &self.conn {
+                        ConnState::Ok => ("●", egui::Color32::from_rgb(126, 214, 141)),
+                        ConnState::Connecting => ("●", egui::Color32::YELLOW),
+                        ConnState::Down(_) => ("●", egui::Color32::from_rgb(240, 100, 100)),
+                    };
+                    ui.label(
+                        egui::RichText::new(dot)
+                            .color(dot_color),
+                    );
                     if let Some(sid) = &self.current_sid {
                         ui.label(format!("sess {}…", &sid[..8.min(sid.len())]));
                     }
@@ -559,22 +659,29 @@ impl DshApp {
                 for (sid_s, cwd_s, running_s) in &sessions_snapshot {
                     let is_current = self.current_sid.as_deref() == Some(sid_s.as_str());
                     let label = format!(
-                        "{} {} · {}",
-                        if *running_s { "⚡" } else { " " },
+                        "{}  {}  · {}",
+                        if *running_s { "●" } else { "○" },
                         cwd_s
                             .as_deref()
                             .and_then(|c| c.split('/').next_back())
                             .unwrap_or("?"),
                         &sid_s[..8.min(sid_s.len())]
                     );
-                    let rich = egui::RichText::new(label).color(if is_current {
+                    let text_color = if is_current {
                         egui::Color32::WHITE
                     } else if *running_s {
-                        egui::Color32::LIGHT_BLUE
+                        egui::Color32::from_rgb(126, 214, 141)
                     } else {
-                        egui::Color32::GRAY
-                    });
-                    if ui.button(rich).clicked() {
+                        egui::Color32::from_rgb(150, 156, 168)
+                    };
+                    // 行样式（非按钮框）：hover 高亮、当前会话底色
+                    let resp = ui.add(
+                        egui::SelectableLabel::new(
+                            is_current,
+                            egui::RichText::new(label).size(13.5).color(text_color),
+                        ),
+                    );
+                    if resp.clicked() {
                         let sid = sid_s.clone();
                         self.switch_session(&sid);
                         return; // 借用结束（切换后 state 变化下一帧重绘）

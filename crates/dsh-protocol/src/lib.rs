@@ -122,9 +122,7 @@ pub fn method_spec(method: &str) -> Option<(&'static str, ArgsShape)> {
         "goals.pause" => ("goals/pause", ArgsShape::Flat),
         "goals.resume" => ("goals/resume", ArgsShape::Flat),
         "goals.clear" => ("goals/clear", ArgsShape::Flat),
-        "workspace.list" => ("workspace/list", ArgsShape::UnderscoreRequest),
         "workspace.create" => ("workspace/create", ArgsShape::Request),
-        "workspace.pick" => ("workspace/pick", ArgsShape::Request),
         "workspace.rename" => ("workspace/rename", ArgsShape::Request),
         "workspace.delete" => ("workspace/delete", ArgsShape::Request),
         "workspace.archiveSession" => ("workspace/archiveSession", ArgsShape::Request),
@@ -177,6 +175,14 @@ pub fn follow_open_payload(session_id: &str, assistant_stream: bool) -> RequestP
                 "assistantStream": assistant_stream
             }
         }),
+    }
+}
+
+/// workspace/follow 的 open 帧 payload（0.3 descriptor：无参数）。
+#[must_use]
+pub fn workspace_follow_open_payload() -> RequestPayload {
+    RequestPayload {
+        args: serde_json::json!({}),
     }
 }
 
@@ -273,7 +279,7 @@ mod spec_tests {
 
     #[test]
     fn underscore_family() {
-        for m in ["session.list", "workspace.list", "skills.list", "job.list"] {
+        for m in ["session.list", "skills.list", "job.list"] {
             let (_, shape) = method_spec(m).unwrap_or_else(|| panic!("{m}"));
             assert_eq!(shape, ArgsShape::UnderscoreRequest, "{m} 应为下划线型");
         }

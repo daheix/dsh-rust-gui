@@ -28,7 +28,7 @@ async fn session_rename_and_search() {
 async fn workspace_list_sessions() {
     let c = DshGatewayClient::new(&base());
     c.bootstrap().await.expect("bootstrap");
-    let _ = c.workspace_list().await; // 404 也可接受（端点可能未开放）
+    // workspace 读取走 mux workspace/follow（见 integration_workspace.rs）
 }
 
 #[tokio::test]

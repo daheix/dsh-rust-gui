@@ -3,7 +3,7 @@
 //! egui 主线程每帧 `poll()` 非阻塞收取 AppEvent；网络动作经 `spawn()` 投到
 //! tokio runtime 执行。channel 容量有限（背压丢弃旧通知类事件，保留数据类）。
 
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
 
 /// UI 消费的应用事件。
@@ -29,6 +29,10 @@ pub enum AppEvent {
     Jobs(Vec<JobSummary>),
     /// 任务操作（kill 等）完成通知
     JobActionDone(String),
+    /// host 连接失败（bootstrap/请求不可达）——UI 显示状态页而非空白
+    ConnDown(String),
+    /// host 连接恢复
+    ConnOk,
 }
 
 #[derive(Debug, Clone)]
