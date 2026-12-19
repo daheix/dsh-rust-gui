@@ -5,7 +5,7 @@
 
 mod bridge;
 
-use bridge::{parse_goal, parse_sessions, AppEvent, RuntimeBridge};
+use bridge::{parse_goal, parse_jobs, parse_sessions, parse_skills, AppEvent, RuntimeBridge};
 use dsh_client::DshGatewayClient;
 use dsh_core::{ConversationView, Folder};
 use eframe::egui;
@@ -54,6 +54,12 @@ struct DshApp {
     current_cwd: Option<String>,
     /// goal 操作进行中（防重复点击）
     goal_action_busy: bool,
+    /// 技能清单（右栏 SKILLS 面板）
+    skills: Vec<bridge::SkillSummary>,
+    /// 任务清单（右栏 JOBS 面板）
+    jobs: Vec<bridge::JobSummary>,
+    /// job 操作进行中（防重复点击）
+    job_action_busy: bool,
 }
 
 impl Default for DshApp {
@@ -74,6 +80,9 @@ impl Default for DshApp {
             error: String::new(),
             bootstrap_done: false,
             goal_action_busy: false,
+            skills: Vec::new(),
+            jobs: Vec::new(),
+            job_action_busy: false,
         }
     }
 }
@@ -105,6 +114,27 @@ impl DshApp {
                     let _ = tx.send(AppEvent::Error(format!("session/list: {e}")));
                 }
             }
+            // skills/jobs 并行拉取（端点不可用/部署未开放时容错清空，不刷错误横幅）
+            let sk_tx = tx.clone();
+            let sk_client = client.clone();
+            tokio::spawn(async move {
+                let items = sk_client
+                    .skills_list()
+                    .await
+                    .map(|v| parse_skills(&v))
+                    .unwrap_or_default();
+                let _ = sk_tx.send(AppEvent::Skills(items));
+            });
+            let jb_tx = tx.clone();
+            let jb_client = client.clone();
+            tokio::spawn(async move {
+                let items = jb_client
+                    .job_list()
+                    .await
+                    .map(|v| parse_jobs(&v))
+                    .unwrap_or_default();
+                let _ = jb_tx.send(AppEvent::Jobs(items));
+            });
         });
     }
 
@@ -192,6 +222,12 @@ impl DshApp {
                 self.refresh_goal();
             }
             AppEvent::Error(e) => self.error = e,
+            AppEvent::Skills(items) => self.skills = items,
+            AppEvent::Jobs(items) => self.jobs = items,
+            AppEvent::JobActionDone(msg) => {
+                self.notice = msg;
+                self.job_action_busy = false;
+            }
             AppEvent::SessionPicked(sid, cwd, _preset) => {
                 self.current_sid = Some(sid.clone());
                 self.current_cwd = cwd;
@@ -262,6 +298,56 @@ impl DshApp {
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Error(format!("切换失败: {e}")));
+                }
+            }
+        });
+    }
+
+    /// 技能加载/卸载（M5 SKILLS 面板）。
+    fn skill_toggle(&mut self, name: &str, loaded: bool) {
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let name = name.to_string();
+        let action = if loaded { "unload" } else { "load" };
+        self.notice = format!("skill {action} {name} 执行中…");
+        self.bridge.spawn_on(async move {
+            let r = if loaded {
+                client.skills_unload(&name).await
+            } else {
+                client.skills_load(&name).await
+            };
+            match r {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::Notice(format!("skill {name} {action} 完成")));
+                    // 刷新清单
+                    if let Ok(v) = client.skills_list().await {
+                        let _ = tx.send(AppEvent::Skills(parse_skills(&v)));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Notice(format!("skill {action} 失败: {e}")));
+                }
+            }
+        });
+    }
+
+    /// 终止任务（M5 JOBS 面板）。
+    fn job_kill(&mut self, job_id: &str) {
+        self.job_action_busy = true;
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let job_id = job_id.to_string();
+        self.notice = format!("job {job_id} 终止中…");
+        self.bridge.spawn_on(async move {
+            match client.job_kill(&job_id).await {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::JobActionDone(format!("job {job_id} 已终止")));
+                    if let Ok(v) = client.job_list().await {
+                        let _ = tx.send(AppEvent::Jobs(parse_jobs(&v)));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::JobActionDone(format!("job 终止失败: {e}")));
                 }
             }
         });
@@ -337,6 +423,80 @@ impl DshApp {
                 ui.separator();
                 ui.label(egui::RichText::new("队列").weak());
                 ui.label(format!("{} 条消息", self.core.view().messages.len()));
+
+                // SKILLS 面板（M5）：清单 + load/unload
+                ui.separator();
+                ui.label(egui::RichText::new("SKILLS").weak());
+                egui::ScrollArea::vertical().max_height(160.0).show_rows(
+                    ui,
+                    18.0,
+                    self.skills.len(),
+                    |ui, range| {
+                        for i in range {
+                            let (name, loaded) = {
+                                let s = &self.skills[i];
+                                (s.name.clone(), s.loaded)
+                            };
+                            ui.horizontal(|ui| {
+                                let mark = if loaded { "●" } else { "○" };
+                                ui.label(
+                                    egui::RichText::new(format!("{mark} {name}"))
+                                        .color(if loaded {
+                                            egui::Color32::LIGHT_GREEN
+                                        } else {
+                                            egui::Color32::GRAY
+                                        }),
+                                );
+                                let action = if loaded { "卸载" } else { "加载" };
+                                if ui.small_button(action).clicked() {
+                                    self.skill_toggle(&name, loaded);
+                                }
+                            });
+                        }
+                        if self.skills.is_empty() {
+                            ui.label(egui::RichText::new("（无技能或端点不可用）").weak());
+                        }
+                    },
+                );
+
+                // JOBS 面板（M5）：清单 + kill
+                ui.separator();
+                ui.label(egui::RichText::new("JOBS").weak());
+                egui::ScrollArea::vertical().max_height(160.0).show_rows(
+                    ui,
+                    18.0,
+                    self.jobs.len(),
+                    |ui, range| {
+                        for i in range {
+                            let (job_id, kind, state) = {
+                                let j = &self.jobs[i];
+                                (
+                                    j.job_id.clone(),
+                                    j.kind.clone(),
+                                    j.state.clone(),
+                                )
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{}{}",
+                                    kind.as_deref().unwrap_or("job"),
+                                    state
+                                        .as_deref()
+                                        .map(|s| format!(" · {s}"))
+                                        .unwrap_or_default()
+                                ));
+                                if !self.job_action_busy
+                                    && ui.small_button("终止").clicked()
+                                {
+                                    self.job_kill(&job_id);
+                                }
+                            });
+                        }
+                        if self.jobs.is_empty() {
+                            ui.label(egui::RichText::new("（无任务或端点不可用）").weak());
+                        }
+                    },
+                );
             });
 
         // 左会话栏

@@ -23,6 +23,12 @@ pub enum AppEvent {
     SessionPicked(String, Option<String>, Option<String>),
     /// goal 操作完成通知
     GoalActionDone(String),
+    /// 技能清单更新
+    Skills(Vec<SkillSummary>),
+    /// 任务清单更新
+    Jobs(Vec<JobSummary>),
+    /// 任务操作（kill 等）完成通知
+    JobActionDone(String),
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +50,22 @@ pub struct GoalSummary {
     pub goal_id: Option<String>,
     /// 当前 revision（GoalRef 的乐观并发控制）
     pub revision: Option<u64>,
+}
+
+/// 技能摘要（skills/list 条目）。
+#[derive(Debug, Clone)]
+pub struct SkillSummary {
+    pub name: String,
+    pub loaded: bool,
+    pub description: Option<String>,
+}
+
+/// 任务摘要（job/list 条目）。
+#[derive(Debug, Clone)]
+pub struct JobSummary {
+    pub job_id: String,
+    pub kind: Option<String>,
+    pub state: Option<String>,
 }
 
 /// tokio runtime 桥：持有 runtime 线程与事件通道。
@@ -173,6 +195,73 @@ pub fn parse_goal(value: &serde_json::Value) -> Option<GoalSummary> {
     })
 }
 
+/// skills/list 响应 → 技能清单（items 数组或裸数组，条目字段容错）。
+#[must_use]
+pub fn parse_skills(value: &serde_json::Value) -> Vec<SkillSummary> {
+    let arr = value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.get("skills").and_then(serde_json::Value::as_array))
+        .or_else(|| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    arr.iter()
+        .filter_map(|s| {
+            let name = s
+                .get("name")
+                .or_else(|| s.get("id"))
+                .and_then(serde_json::Value::as_str)?
+                .to_string();
+            Some(SkillSummary {
+                name,
+                loaded: s
+                    .get("loaded")
+                    .or_else(|| s.get("enabled"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                description: s
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from),
+            })
+        })
+        .collect()
+}
+
+/// job/list 响应 → 任务清单（items 数组或裸数组，条目字段容错）。
+#[must_use]
+pub fn parse_jobs(value: &serde_json::Value) -> Vec<JobSummary> {
+    let arr = value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.get("jobs").and_then(serde_json::Value::as_array))
+        .or_else(|| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    arr.iter()
+        .filter_map(|j| {
+            let job_id = j
+                .get("jobId")
+                .or_else(|| j.get("id"))
+                .and_then(serde_json::Value::as_str)?
+                .to_string();
+            Some(JobSummary {
+                job_id,
+                kind: j
+                    .get("kind")
+                    .or_else(|| j.get("type"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from),
+                state: j
+                    .get("state")
+                    .or_else(|| j.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +294,41 @@ mod tests {
         let v = json!({"objective": "x", "phase": "p"});
         let g = parse_goal(&v).expect("goal");
         assert_eq!(g.objective, "x");
+    }
+
+    #[test]
+    fn parse_skills_items_shape() {
+        let v = json!({"items": [
+            {"name": "graphflow", "loaded": true, "description": "图谱编排"},
+            {"name": "todo", "enabled": false}
+        ]});
+        let sk = parse_skills(&v);
+        assert_eq!(sk.len(), 2);
+        assert_eq!(sk[0].name, "graphflow");
+        assert!(sk[0].loaded);
+        assert_eq!(sk[0].description.as_deref(), Some("图谱编排"));
+        assert!(!sk[1].loaded, "enabled=false 应映射 loaded=false");
+    }
+
+    #[test]
+    fn parse_skills_bare_array_and_missing_fields() {
+        let v = json!([{"id": "s1"}, {}]);
+        let sk = parse_skills(&v);
+        assert_eq!(sk.len(), 1, "无 name/id 的条目应跳过");
+        assert_eq!(sk[0].name, "s1");
+        assert!(!sk[0].loaded);
+    }
+
+    #[test]
+    fn parse_jobs_items_shape() {
+        let v = json!({"jobs": [
+            {"jobId": "j1", "kind": "goal-round", "state": "running"},
+            {"id": "j2", "status": "done"}
+        ]});
+        let jobs = parse_jobs(&v);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].job_id, "j1");
+        assert_eq!(jobs[0].kind.as_deref(), Some("goal-round"));
+        assert_eq!(jobs[1].state.as_deref(), Some("done"));
     }
 }
