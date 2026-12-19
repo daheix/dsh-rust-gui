@@ -119,6 +119,8 @@ struct DshApp {
     remote_approvals: Vec<bridge::ApprovalPending>,
     /// $events 流是否已启动（幂等）
     events_started: bool,
+    /// 打开的会话 tab（sid 列表，顺序即 tab 顺序）
+    open_tabs: Vec<String>,
     archived_count: usize,
     pinned_count: usize,
     /// job 操作进行中（防重复点击）
@@ -154,6 +156,7 @@ impl Default for DshApp {
             remote_client_id: Arc::new(std::sync::Mutex::new(None)),
             remote_approvals: Vec::new(),
             events_started: false,
+            open_tabs: Vec::new(),
         }
     }
 }
@@ -469,6 +472,10 @@ impl DshApp {
 
     /// 切换会话（左栏点击/快捷选择）。
     fn switch_session(&mut self, sid: &str) {
+        // tab 登记（去重，最新激活排到最后展示位）
+        if !self.open_tabs.iter().any(|s| s == sid) {
+            self.open_tabs.push(sid.to_string());
+        }
         if self.current_sid.as_deref() == Some(sid) {
             return;
         }
@@ -716,6 +723,62 @@ impl DshApp {
                 });
             });
         });
+
+        // 会话 tab 条（多窗口：点击切换 + × 关闭）
+        if !self.open_tabs.is_empty() {
+            egui::TopBottomPanel::top("session_tabs")
+                .exact_height(30.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut close_tab: Option<String> = None;
+                        let mut activate: Option<String> = None;
+                        let snapshot: Vec<String> = self.open_tabs.clone();
+                        for sid_s in &snapshot {
+                            let is_active = self.current_sid.as_deref() == Some(sid_s.as_str());
+                            let title = self
+                                .sessions
+                                .iter()
+                                .find(|x| x.session_id == *sid_s)
+                                .and_then(|x| x.cwd.clone())
+                                .and_then(|c| c.split('/').next_back().map(String::from))
+                                .unwrap_or_else(|| sid_s[..8.min(sid_s.len())].to_string());
+                            ui.horizontal(|ui| {
+                                let sel = ui.add(
+                                    egui::SelectableLabel::new(
+                                        is_active,
+                                        egui::RichText::new(ellipsis(&title, 12)).size(12.5),
+                                    ),
+                                );
+                                if sel.clicked() {
+                                    activate = Some(sid_s.clone());
+                                }
+                                if ui.small_button("×").clicked() {
+                                    close_tab = Some(sid_s.clone());
+                                }
+                            });
+                            ui.separator();
+                        }
+                        if let Some(sid) = activate {
+                            if self.current_sid.as_deref() != Some(sid.as_str()) {
+                                self.switch_session(&sid);
+                            }
+                        }
+                        if let Some(sid) = close_tab {
+                            self.open_tabs.retain(|s| s != &sid);
+                            if self.current_sid.as_deref() == Some(sid.as_str()) {
+                                // 关闭的是当前 tab → 切到相邻 tab 或清空
+                                if let Some(next) = self.open_tabs.last().cloned() {
+                                    self.switch_session(&next);
+                                } else {
+                                    self.current_sid = None;
+                                    self.current_cwd = None;
+                                    self.core = Folder::new();
+                                }
+                            }
+                        }
+                    });
+                });
+        }
 
         // 右状态面板
         egui::SidePanel::right("status")
