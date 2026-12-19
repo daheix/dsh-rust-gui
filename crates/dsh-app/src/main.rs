@@ -558,6 +558,42 @@ impl DshApp {
         });
     }
 
+    /// 归档会话（workspace/archiveSession，写端点）。
+    fn workspace_archive(&mut self, session_id: &str) {
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let sid = session_id.to_string();
+        self.notice = format!("归档 {session_id} 提交中…");
+        self.bridge.spawn_on(async move {
+            match client.workspace_archive_session(&sid).await {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::ApprovalAnswered(format!("会话 {} 已归档", &sid[..8.min(sid.len())])));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ApprovalAnswered(format!("归档失败: {e}")));
+                }
+            }
+        });
+    }
+
+    /// 置顶会话（workspace/pinSession，写端点）。
+    fn workspace_pin(&mut self, session_id: &str) {
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let sid = session_id.to_string();
+        self.notice = format!("置顶 {session_id} 提交中…");
+        self.bridge.spawn_on(async move {
+            match client.workspace_pin_session(&sid).await {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::ApprovalAnswered(format!("会话 {} 已置顶", &sid[..8.min(sid.len())])));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ApprovalAnswered(format!("置顶失败: {e}")));
+                }
+            }
+        });
+    }
+
     /// 终止任务（M5 JOBS 面板）。
     fn job_kill(&mut self, job_id: &str) {
         self.job_action_busy = true;
@@ -931,6 +967,19 @@ impl DshApp {
                         let sid = sid_s.clone();
                         self.switch_session(&sid);
                         return; // 借用结束（切换后 state 变化下一帧重绘）
+                    }
+                    // 行尾操作：置顶/归档（写端点，用户显式点击才触发）
+                    if resp.hovered() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("档").on_hover_text("归档此会话").clicked() {
+                                self.workspace_archive(&sid_s.clone());
+                                return;
+                            }
+                            if ui.small_button("顶").on_hover_text("置顶此会话").clicked() {
+                                self.workspace_pin(&sid_s.clone());
+                                return;
+                            }
+                        });
                     }
                 }
             });
