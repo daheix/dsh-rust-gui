@@ -42,6 +42,30 @@ fn main() -> eframe::Result {
             v.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
             style.spacing.item_spacing = egui::vec2(8.0, 4.0);
             ctx.set_style(style);
+            // 中文字体：加载系统 Noto Sans CJK（egui 默认字体无 CJK 字形，否则全渲染为方块）
+            {
+                let mut fonts = egui::FontDefinitions::default();
+                for cand in [
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                ] {
+                    if let Ok(data) = std::fs::read(cand) {
+                        fonts.font_data.insert(
+                            "cjk".into(),
+                            egui::FontData::from_owned(data).into(),
+                        );
+                        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                            fonts
+                                .families
+                                .entry(family)
+                                .or_default()
+                                .push("cjk".into());
+                        }
+                        break;
+                    }
+                }
+                ctx.set_fonts(fonts);
+            }
             Ok(Box::new(DshApp::default()))
         }),
     )
@@ -132,6 +156,11 @@ impl DshApp {
         let client = Arc::clone(&self.client);
         let base_url = self.base_url.clone();
         self.bridge.spawn_on(async move {
+            // 先领 cookie（免 token 两跳：GET / → 303+set-cookie）；缺失则 401
+            if let Err(e) = client.bootstrap().await {
+                let _ = tx.send(AppEvent::ConnDown(format!("bootstrap: {e}")));
+                return;
+            }
             match client.session_list().await {
                 Ok(v) => {
                     let items = parse_sessions(&v);
