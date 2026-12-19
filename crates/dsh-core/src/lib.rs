@@ -31,6 +31,31 @@ pub struct ConversationView {
     pub pending_questions: Vec<QuestionView>,
     /// 子代理描述（subagent/descriptor 事件）
     pub subagents: Vec<SubagentView>,
+    /// 专家团成员（team/member 事件）
+    pub team_members: Vec<TeamMemberView>,
+    /// 专家团任务（team/task 事件）
+    pub team_tasks: Vec<TeamTaskView>,
+    /// 专家团启用（team/mode 事件）
+    pub team_enabled: bool,
+}
+
+/// 专家团成员快照（team/member data.member）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamMemberView {
+    pub id: String,
+    pub name: String,
+    pub phase: Option<String>,
+    pub provider: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 专家团任务快照（team/task data.task）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeamTaskView {
+    pub id: String,
+    pub subject: String,
+    pub status: Option<String>,
+    pub owner_name: Option<String>,
 }
 
 /// 待审批项（0.3 会话事件 approval/asked data）。
@@ -187,6 +212,91 @@ impl Folder {
                 self.view
                     .pending_questions
                     .retain(|q| q.id != id);
+            }
+            // 专家团（team/* 事件）：member/task upsert、mode 开关
+            "team/mode" => {
+                self.view.team_enabled = data
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            }
+            "team/member" => {
+                let m = data.get("member").unwrap_or(&data);
+                let id = m
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() {
+                    let mv = TeamMemberView {
+                        name: m
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("?")
+                            .to_string(),
+                        phase: m
+                            .get("phase")
+                            .and_then(serde_json::Value::as_str)
+                            .map(String::from),
+                        provider: m
+                            .get("provider")
+                            .and_then(serde_json::Value::as_str)
+                            .map(String::from),
+                        error: m.get("error").and_then(serde_json::Value::as_str).map(String::from),
+                        id,
+                    };
+                    match self
+                        .view
+                        .team_members
+                        .iter_mut()
+                        .find(|x| x.id == mv.id)
+                    {
+                        Some(existing) => *existing = mv,
+                        None => self.view.team_members.push(mv),
+                    }
+                }
+            }
+            "team/task" => {
+                let task = data.get("task").unwrap_or(&data);
+                let id = task
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let status = task
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() {
+                    // deleted 任务出队
+                    if status == "deleted" {
+                        self.view.team_tasks.retain(|x| x.id != id);
+                    } else {
+                        let tv = TeamTaskView {
+                            subject: task
+                                .get("subject")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("?")
+                                .to_string(),
+                            status: if status.is_empty() { None } else { Some(status) },
+                            owner_name: task
+                                .get("ownerName")
+                                .and_then(serde_json::Value::as_str)
+                                .map(String::from),
+                            id,
+                        };
+                        match self
+                            .view
+                            .team_tasks
+                            .iter_mut()
+                            .find(|x| x.id == tv.id)
+                        {
+                            Some(existing) => *existing = tv,
+                            None => self.view.team_tasks.push(tv),
+                        }
+                    }
+                }
             }
             // 子代理描述（subagent/descriptor 事件 data 容错：id/agentId + label/name）
             "subagent/descriptor" | "subagent/catalog" => {
@@ -458,6 +568,24 @@ mod tests {
         assert_eq!(f.view().pending_questions[0].text, "选 A 还是 B？");
         f.apply_event(&json!({"type":"question/answered","seq":21,"data":{"id":"q1"}}));
         assert!(f.view().pending_questions.is_empty());
+    }
+
+    #[test]
+    fn team_member_task_lifecycle() {
+        let mut f = Folder::new();
+        f.apply_event(&json!({"type":"team/mode","seq":40,"data":{"enabled":true}}));
+        assert!(f.view().team_enabled);
+        f.apply_event(&json!({"type":"team/member","seq":41,"data":{"version":2,"teamId":"t","member":{"id":"lead","name":"orchestrator","provider":"magpie","phase":"active"}}}));
+        f.apply_event(&json!({"type":"team/member","seq":42,"data":{"member":{"id":"w1","name":"explorer","phase":"done"}}}));
+        assert_eq!(f.view().team_members.len(), 2);
+        assert_eq!(f.view().team_members[0].name, "orchestrator");
+        f.apply_event(&json!({"type":"team/task","seq":43,"data":{"task":{"id":"k1","subject":"实现 X","status":"in_progress","ownerName":"orchestrator"}}}));
+        f.apply_event(&json!({"type":"team/task","seq":44,"data":{"task":{"id":"k1","revision":2,"subject":"实现 X","status":"completed"}}}));
+        assert_eq!(f.view().team_tasks.len(), 1);
+        assert_eq!(f.view().team_tasks[0].status.as_deref(), Some("completed"));
+        // deleted 出队
+        f.apply_event(&json!({"type":"team/task","seq":45,"data":{"task":{"id":"k1","status":"deleted"}}}));
+        assert!(f.view().team_tasks.is_empty());
     }
 
     #[test]

@@ -77,6 +77,7 @@ enum ViewMode {
     Chat,
     Trajectory,
     Context,
+    Team,
 }
 
 /// 连接状态（host 不可达时显示明确状态页，而非空白骨架）。
@@ -1066,6 +1067,7 @@ impl DshApp {
                     (ViewMode::Chat, "对话"),
                     (ViewMode::Trajectory, "轨迹"),
                     (ViewMode::Context, "上下文"),
+                    (ViewMode::Team, "专家团"),
                 ] {
                     if ui
                         .add(egui::SelectableLabel::new(
@@ -1089,7 +1091,71 @@ impl DshApp {
             ui.separator();
             // 非对话视图：独立渲染区（不与消息流混排）
             if self.view_mode != ViewMode::Chat {
-                if self.view_mode == ViewMode::Trajectory {
+                if self.view_mode == ViewMode::Team {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let view = self.core.view();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "专家团 {}",
+                                if view.team_enabled { "（启用中）" } else { "（未启用）" }
+                            ))
+                            .strong(),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("成员").weak());
+                        for m in &view.team_members {
+                            ui.horizontal(|ui| {
+                                let phase_color = match m.phase.as_deref() {
+                                    Some("active") => egui::Color32::from_rgb(126, 214, 141),
+                                    Some("done") => egui::Color32::GRAY,
+                                    _ => egui::Color32::YELLOW,
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "● {} ({})",
+                                        m.name,
+                                        m.phase.as_deref().unwrap_or("?")
+                                    ))
+                                    .color(phase_color),
+                                );
+                                if let Some(p) = &m.provider {
+                                    ui.label(egui::RichText::new(ellipsis(p, 16)).small().color(egui::Color32::GRAY));
+                                }
+                            });
+                            if let Some(e) = &m.error {
+                                ui.label(egui::RichText::new(ellipsis(e, 50)).small().color(egui::Color32::RED));
+                            }
+                        }
+                        if view.team_members.is_empty() {
+                            ui.label(egui::RichText::new("（无成员记录）").weak());
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("任务").weak());
+                        for k in &view.team_tasks {
+                            ui.horizontal(|ui| {
+                                let (mark, color) = match k.status.as_deref() {
+                                    Some("completed") => ("✓", egui::Color32::GRAY),
+                                    Some("in_progress") => ("▶", egui::Color32::from_rgb(126, 214, 141)),
+                                    _ => ("○", egui::Color32::from_rgb(230, 200, 120)),
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{mark} {} {}",
+                                        ellipsis(&k.subject, 26),
+                                        k.status.as_deref().unwrap_or("?")
+                                    ))
+                                    .color(color),
+                                );
+                                if let Some(o) = &k.owner_name {
+                                    ui.label(egui::RichText::new(ellipsis(o, 14)).small().color(egui::Color32::GRAY));
+                                }
+                            });
+                        }
+                        if view.team_tasks.is_empty() {
+                            ui.label(egui::RichText::new("（无任务记录）").weak());
+                        }
+                    });
+                } else if self.view_mode == ViewMode::Trajectory {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         let view = self.core.view();
                         let mut tools = 0;
