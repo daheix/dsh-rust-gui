@@ -1,7 +1,7 @@
 //! dsh-app — eframe/egui 界面（web 同构三栏布局，真实数据接线）。
 //!
 //! M4（2026-12-19）：tokio runtime 桥 + follow 流 → dsh-core Folder → egui 渲染。
-//! 布局对标 web：左会话栏（⚡running/goal）/ 中对话流（流式草稿）/ 右状态面板 / 底部输入。
+//! 布局对标 web：左会话栏（时间分组）/ 中对话流（最近 30 条 + 居中大输入框）/ 右状态面板。
 
 mod bridge;
 
@@ -27,20 +27,68 @@ fn main() -> eframe::Result {
         "dsh-rust-gui",
         options,
         Box::new(|cc| {
-            // 深色主题（对齐 web 观感）：深底、浅字、蓝色选中
+            // 现代深色主题：分层炭黑底 + 靛蓝强调 + 卡片圆角
             let ctx = &cc.egui_ctx;
             let mut style = (*ctx.style()).clone();
             let v = &mut style.visuals;
             *v = egui::Visuals::dark();
-            v.panel_fill = egui::Color32::from_rgb(24, 26, 31);
-            v.window_fill = egui::Color32::from_rgb(28, 30, 36);
-            v.extreme_bg_color = egui::Color32::from_rgb(16, 17, 20);
-            v.faint_bg_color = egui::Color32::from_rgb(32, 35, 42);
-            v.selection.bg_fill = egui::Color32::from_rgb(38, 79, 120);
-            v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 156, 238));
-            v.override_text_color = Some(egui::Color32::from_rgb(212, 217, 226));
-            v.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-            style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+            v.panel_fill = BG_PANEL;
+            v.window_fill = BG_PANEL;
+            v.extreme_bg_color = BG_INPUT;
+            v.faint_bg_color = BG_CARD;
+            v.override_text_color = Some(TEXT);
+            v.selection.bg_fill = egui::Color32::from_rgb(48, 66, 128);
+            v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+            v.hyperlink_color = ACCENT;
+            v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+            v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_DIM);
+            v.widgets.inactive.bg_fill = BG_CARD;
+            v.widgets.inactive.weak_bg_fill = BG_CARD;
+            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+            v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+            v.widgets.inactive.rounding = egui::Rounding::same(7.0);
+            v.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 46, 58);
+            v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(40, 46, 58);
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 88, 110));
+            v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+            v.widgets.hovered.rounding = egui::Rounding::same(7.0);
+            v.widgets.active.bg_fill = egui::Color32::from_rgb(54, 64, 84);
+            v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(54, 64, 84);
+            v.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+            v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+            v.widgets.active.rounding = egui::Rounding::same(7.0);
+            v.widgets.open.bg_fill = egui::Color32::from_rgb(36, 42, 55);
+            v.widgets.open.weak_bg_fill = egui::Color32::from_rgb(36, 42, 55);
+            v.widgets.open.rounding = egui::Rounding::same(7.0);
+            v.window_rounding = egui::Rounding::same(10.0);
+            v.menu_rounding = egui::Rounding::same(8.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 5.0);
+            style.spacing.interact_size.y = 26.0;
+            style.spacing.scroll.bar_width = 6.0;
+            style.text_styles = [
+                (
+                    egui::TextStyle::Heading,
+                    egui::FontId::new(18.0, egui::FontFamily::Proportional),
+                ),
+                (
+                    egui::TextStyle::Body,
+                    egui::FontId::new(13.5, egui::FontFamily::Proportional),
+                ),
+                (
+                    egui::TextStyle::Monospace,
+                    egui::FontId::new(12.5, egui::FontFamily::Monospace),
+                ),
+                (
+                    egui::TextStyle::Button,
+                    egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                ),
+                (
+                    egui::TextStyle::Small,
+                    egui::FontId::new(11.5, egui::FontFamily::Proportional),
+                ),
+            ]
+            .into();
             ctx.set_style(style);
             // 中文字体：加载系统 Noto Sans CJK（egui 默认字体无 CJK 字形，否则全渲染为方块）
             {
@@ -130,6 +178,10 @@ struct DshApp {
     events_started: bool,
     /// 打开的会话 tab（sid 列表，顺序即 tab 顺序）
     open_tabs: Vec<String>,
+    /// 会话分组展开上限（分组名 → 已显示条数；默认每组 20，防 1000+ 会话全量渲染卡顿）
+    session_group_show: std::collections::HashMap<&'static str, usize>,
+    /// 对话显示条数（默认最近 30 条，加载更早每次 +30）
+    chat_visible_count: usize,
     /// 中栏视图（对话/轨迹/上下文）
     view_mode: ViewMode,
     archived_count: usize,
@@ -168,6 +220,8 @@ impl Default for DshApp {
             remote_approvals: Vec::new(),
             events_started: false,
             open_tabs: Vec::new(),
+            session_group_show: std::collections::HashMap::new(),
+            chat_visible_count: 30,
             view_mode: ViewMode::Chat,
         }
     }
@@ -439,6 +493,7 @@ impl DshApp {
                 self.current_sid = Some(sid.clone());
                 self.current_cwd = cwd;
                 self.core = Folder::new();
+                self.chat_visible_count = 30;
                 self.refresh_goal();
                 self.start_follow();
             }
@@ -638,6 +693,14 @@ impl DshApp {
 
 impl eframe::App for DshApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 鼠标增强：Ctrl+滚轮调整全局字号（0.6~2.5 倍）
+        ctx.input(|i| {
+            if i.modifiers.ctrl && i.raw_scroll_delta.y != 0.0 {
+                let cur = ctx.pixels_per_point();
+                let next = (cur + if i.raw_scroll_delta.y > 0.0 { 0.1 } else { -0.1 }).clamp(0.6, 2.5);
+                ctx.set_pixels_per_point(next);
+            }
+        });
         if !self.bootstrap_done {
             self.bootstrap_done = true;
             self.bootstrap_sessions();
@@ -702,593 +765,1536 @@ impl eframe::App for DshApp {
 
 impl DshApp {
     fn draw(&mut self, ctx: &egui::Context) {
-        // 顶栏
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("dsh-rust-gui").strong());
-                ui.separator();
-                if let Some(g) = &self.goal {
-                    ui.label(
-                        egui::RichText::new(format!("⚡ {}", ellipsis(&g.objective, 40)))
-                            .color(egui::Color32::LIGHT_BLUE),
-                    );
-                    if let Some(r) = g.rounds_started {
-                        ui.label(format!("第{r}轮"));
-                    }
-                } else {
-                    ui.label(egui::RichText::new("（无活动 goal）").weak());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // 连接状态指示
-                    let (dot, dot_color) = match &self.conn {
-                        ConnState::Ok => ("●", egui::Color32::from_rgb(126, 214, 141)),
-                        ConnState::Connecting => ("●", egui::Color32::YELLOW),
-                        ConnState::Down(_) => ("●", egui::Color32::from_rgb(240, 100, 100)),
-                    };
-                    ui.label(
-                        egui::RichText::new(dot)
-                            .color(dot_color),
-                    );
-                    if let Some(sid) = &self.current_sid {
-                        ui.label(format!("sess {}…", &sid[..8.min(sid.len())]));
-                    }
-                });
-            });
-        });
-
-        // 会话 tab 条（多窗口：点击切换 + × 关闭）
-        if !self.open_tabs.is_empty() {
-            egui::TopBottomPanel::top("session_tabs")
-                .exact_height(30.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut close_tab: Option<String> = None;
-                        let mut activate: Option<String> = None;
-                        let snapshot: Vec<String> = self.open_tabs.clone();
-                        for sid_s in &snapshot {
-                            let is_active = self.current_sid.as_deref() == Some(sid_s.as_str());
-                            let title = self
-                                .sessions
-                                .iter()
-                                .find(|x| x.session_id == *sid_s)
-                                .and_then(|x| x.cwd.clone())
-                                .and_then(|c| c.split('/').next_back().map(String::from))
-                                .unwrap_or_else(|| sid_s[..8.min(sid_s.len())].to_string());
-                            ui.horizontal(|ui| {
-                                let sel = ui.add(
-                                    egui::SelectableLabel::new(
-                                        is_active,
-                                        egui::RichText::new(ellipsis(&title, 12)).size(12.5),
-                                    ),
-                                );
-                                if sel.clicked() {
-                                    activate = Some(sid_s.clone());
-                                }
-                                if ui.small_button("×").clicked() {
-                                    close_tab = Some(sid_s.clone());
-                                }
-                            });
-                            ui.separator();
-                        }
-                        if let Some(sid) = activate {
-                            if self.current_sid.as_deref() != Some(sid.as_str()) {
-                                self.switch_session(&sid);
-                            }
-                        }
-                        if let Some(sid) = close_tab {
-                            self.open_tabs.retain(|s| s != &sid);
-                            if self.current_sid.as_deref() == Some(sid.as_str()) {
-                                // 关闭的是当前 tab → 切到相邻 tab 或清空
-                                if let Some(next) = self.open_tabs.last().cloned() {
-                                    self.switch_session(&next);
-                                } else {
-                                    self.current_sid = None;
-                                    self.current_cwd = None;
-                                    self.core = Folder::new();
-                                }
-                            }
-                        }
-                    });
-                });
-        }
-
-        // 右状态面板
-        egui::SidePanel::right("status")
-            .resizable(true)
-            .default_width(240.0)
+        // ── 顶栏 ──
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(16.0, 9.0)),
+            )
             .show(ctx, |ui| {
-                ui.heading("状态");
-                ui.separator();
-                ui.label(egui::RichText::new("GOAL").weak());
-                match &self.goal {
-                    Some(g) => {
-                        ui.label(ellipsis(&g.objective, 40));
-                        if let Some(p) = &g.phase {
-                            ui.label(format!("阶段 {p}"));
-                        }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("◆ dsh")
+                            .size(15.0)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.label(egui::RichText::new("Rust GUI").size(11.5).color(TEXT_MUTED));
+                    ui.add_space(10.0);
+                    if let Some(g) = &self.goal {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(36, 44, 74))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(9.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("⚡ {}", ellipsis(&g.objective, 42)))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(186, 200, 255)),
+                                );
+                            });
                         if let Some(r) = g.rounds_started {
-                            ui.label(format!("第 {r} 轮"));
-                        }
-                    }
-                    None => {
-                        ui.label(egui::RichText::new("（无）").weak());
-                    }
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("子代理").weak());
-                {
-                    let subs = self.core.view().subagents.clone();
-                    if subs.is_empty() {
-                        ui.label(egui::RichText::new("（无）").weak());
-                    }
-                    for s in &subs {
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{} {}",
-                                s.state.as_deref().unwrap_or("·"),
-                                ellipsis(&s.label, 18)
-                            ));
-                        });
-                    }
-                }
-                // 待审批（remote waterfall 实时入队，带 允许/拒绝 按钮）
-                {
-                    let has_remote = !self.remote_approvals.is_empty();
-                    let has_local = !self.core.view().pending_approvals.is_empty();
-                    if has_remote || has_local {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "待审批 ({})",
-                                self.remote_approvals.len() + self.core.view().pending_approvals.len()
-                            ))
-                            .color(egui::Color32::YELLOW),
-                        );
-                    }
-                    if has_remote {
-                        let snapshot: Vec<bridge::ApprovalPending> = self.remote_approvals.clone();
-                        for a in &snapshot {
-                            ui.horizontal(|ui| {
-                                ui.label(ellipsis(
-                                    &format!("{} {}", a.tool_name, a.reason.as_deref().unwrap_or("")),
-                                    18,
-                                ));
-                                if ui.small_button("允许").clicked() {
-                                    self.approval_answer(&a.event_id, true);
-                                }
-                                if ui.small_button("拒绝").clicked() {
-                                    self.approval_answer(&a.event_id, false);
-                                }
-                            });
-                        }
-                    }
-                    if has_local {
-                        for a in &self.core.view().pending_approvals {
-                            ui.label(ellipsis(
-                                &format!("{} {}", a.tool_name, a.reason.as_deref().unwrap_or("")),
-                                22,
-                            ));
-                        }
-                        if !has_remote {
-                            ui.label(egui::RichText::new("（会话级审批在 web 端决定）").weak().small());
-                        }
-                    }
-                }
-                // 待提问（事件流 question/asked 实时入队）
-                {
-                    let questions = self.core.view().pending_questions.clone();
-                    if !questions.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!("待提问 ({})", questions.len()))
-                                .color(egui::Color32::YELLOW),
-                        );
-                        for q in &questions {
-                            ui.label(ellipsis(&q.text, 40));
-                        }
-                    }
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("队列").weak());
-                ui.label(format!("{} 条消息", self.core.view().messages.len()));
-
-                // WORKSPACE 面板（M5）：mux baseline 快照
-                ui.separator();
-                ui.label(egui::RichText::new("WORKSPACE").weak());
-                for w in &self.workspaces {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "▾ {} · {} 会话",
-                                ellipsis(&w.title, 14),
-                                w.session_ids.len()
-                            ))
-                            .color(egui::Color32::from_rgb(160, 200, 255)),
-                        );
-                    });
-                    ui.label(
-                        egui::RichText::new(ellipsis(&w.path, 30))
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                }
-                if self.workspaces.is_empty() {
-                    ui.label(egui::RichText::new("（无工作区）").weak());
-                }
-                if self.archived_count > 0 || self.pinned_count > 0 {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "归档 {} · 置顶 {}",
-                            self.archived_count, self.pinned_count
-                        ))
-                        .small()
-                        .color(egui::Color32::GRAY),
-                    );
-                }
-
-                // SKILLS 面板（M5）：清单 + load/unload
-                ui.separator();
-                ui.label(egui::RichText::new("SKILLS").weak());
-                egui::ScrollArea::vertical().max_height(160.0).show_rows(
-                    ui,
-                    18.0,
-                    self.skills.len(),
-                    |ui, range| {
-                        for i in range {
-                            let (name, loaded) = {
-                                let s = &self.skills[i];
-                                (s.name.clone(), s.loaded)
-                            };
-                            ui.horizontal(|ui| {
-                                let mark = if loaded { "●" } else { "○" };
-                                ui.label(
-                                    egui::RichText::new(format!("{mark} {name}"))
-                                        .color(if loaded {
-                                            egui::Color32::LIGHT_GREEN
-                                        } else {
-                                            egui::Color32::GRAY
-                                        }),
-                                );
-                                let action = if loaded { "卸载" } else { "加载" };
-                                if ui.small_button(action).clicked() {
-                                    self.skill_toggle(&name, loaded);
-                                }
-                            });
-                        }
-                        if self.skills.is_empty() {
-                            ui.label(egui::RichText::new("（无技能或端点不可用）").weak());
-                        }
-                    },
-                );
-
-                // JOBS 面板（M5）：清单 + kill
-                ui.separator();
-                ui.label(egui::RichText::new("JOBS").weak());
-                egui::ScrollArea::vertical().max_height(160.0).show_rows(
-                    ui,
-                    18.0,
-                    self.jobs.len(),
-                    |ui, range| {
-                        for i in range {
-                            let (job_id, kind, state) = {
-                                let j = &self.jobs[i];
-                                (
-                                    j.job_id.clone(),
-                                    j.kind.clone(),
-                                    j.state.clone(),
-                                )
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{}{}",
-                                    kind.as_deref().unwrap_or("job"),
-                                    state
-                                        .as_deref()
-                                        .map(|s| format!(" · {s}"))
-                                        .unwrap_or_default()
-                                ));
-                                if !self.job_action_busy
-                                    && ui.small_button("终止").clicked()
-                                {
-                                    self.job_kill(&job_id);
-                                }
-                            });
-                        }
-                        if self.jobs.is_empty() {
-                            ui.label(egui::RichText::new("（无任务或端点不可用）").weak());
-                        }
-                    },
-                );
-            });
-
-        // 左会话栏
-        egui::SidePanel::left("sessions")
-            .resizable(true)
-            .default_width(220.0)
-            .show(ctx, |ui| {
-                ui.heading("会话");
-                ui.separator();
-                let sessions_snapshot: Vec<(String, Option<String>, bool)> = self
-                    .sessions
-                    .iter()
-                    .map(|s| (s.session_id.clone(), s.cwd.clone(), s.running))
-                    .collect();
-                for (sid_s, cwd_s, running_s) in &sessions_snapshot {
-                    let is_current = self.current_sid.as_deref() == Some(sid_s.as_str());
-                    let label = format!(
-                        "{}  {}  · {}",
-                        if *running_s { "●" } else { "○" },
-                        cwd_s
-                            .as_deref()
-                            .and_then(|c| c.split('/').next_back())
-                            .unwrap_or("?"),
-                        &sid_s[..8.min(sid_s.len())]
-                    );
-                    let text_color = if is_current {
-                        egui::Color32::WHITE
-                    } else if *running_s {
-                        egui::Color32::from_rgb(126, 214, 141)
-                    } else {
-                        egui::Color32::from_rgb(150, 156, 168)
-                    };
-                    // 行样式（非按钮框）：hover 高亮、当前会话底色
-                    let resp = ui.add(
-                        egui::SelectableLabel::new(
-                            is_current,
-                            egui::RichText::new(label).size(13.5).color(text_color),
-                        ),
-                    );
-                    if resp.clicked() {
-                        let sid = sid_s.clone();
-                        self.switch_session(&sid);
-                        return; // 借用结束（切换后 state 变化下一帧重绘）
-                    }
-                    // 行尾操作：置顶/归档（写端点，用户显式点击才触发）
-                    if resp.hovered() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("档").on_hover_text("归档此会话").clicked() {
-                                self.workspace_archive(&sid_s.clone());
-                                return;
-                            }
-                            if ui.small_button("顶").on_hover_text("置顶此会话").clicked() {
-                                self.workspace_pin(&sid_s.clone());
-                                return;
-                            }
-                        });
-                    }
-                }
-            });
-
-        // 中央面板：视图标签（对话/轨迹/上下文，对齐 web 顶部）+ 内容分流
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let mode = self.view_mode;
-                for (m, label) in [
-                    (ViewMode::Chat, "对话"),
-                    (ViewMode::Trajectory, "轨迹"),
-                    (ViewMode::Context, "上下文"),
-                    (ViewMode::Team, "专家团"),
-                ] {
-                    if ui
-                        .add(egui::SelectableLabel::new(
-                            mode == m,
-                            egui::RichText::new(label).size(13.0),
-                        ))
-                        .clicked()
-                    {
-                        self.view_mode = m;
-                    }
-                }
-                ui.separator();
-                if let Some(mo) = &self.core.view().model {
-                    ui.label(
-                        egui::RichText::new(ellipsis(mo, 30))
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                }
-            });
-            ui.separator();
-            // 非对话视图：独立渲染区（不与消息流混排）
-            if self.view_mode != ViewMode::Chat {
-                if self.view_mode == ViewMode::Team {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let view = self.core.view();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "专家团 {}",
-                                if view.team_enabled { "（启用中）" } else { "（未启用）" }
-                            ))
-                            .strong(),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("成员").weak());
-                        for m in &view.team_members {
-                            ui.horizontal(|ui| {
-                                let phase_color = match m.phase.as_deref() {
-                                    Some("active") => egui::Color32::from_rgb(126, 214, 141),
-                                    Some("done") => egui::Color32::GRAY,
-                                    _ => egui::Color32::YELLOW,
-                                };
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "● {} ({})",
-                                        m.name,
-                                        m.phase.as_deref().unwrap_or("?")
-                                    ))
-                                    .color(phase_color),
-                                );
-                                if let Some(p) = &m.provider {
-                                    ui.label(egui::RichText::new(ellipsis(p, 16)).small().color(egui::Color32::GRAY));
-                                }
-                            });
-                            if let Some(e) = &m.error {
-                                ui.label(egui::RichText::new(ellipsis(e, 50)).small().color(egui::Color32::RED));
-                            }
-                        }
-                        if view.team_members.is_empty() {
-                            ui.label(egui::RichText::new("（无成员记录）").weak());
-                        }
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("任务").weak());
-                        for k in &view.team_tasks {
-                            ui.horizontal(|ui| {
-                                let (mark, color) = match k.status.as_deref() {
-                                    Some("completed") => ("✓", egui::Color32::GRAY),
-                                    Some("in_progress") => ("▶", egui::Color32::from_rgb(126, 214, 141)),
-                                    _ => ("○", egui::Color32::from_rgb(230, 200, 120)),
-                                };
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{mark} {} {}",
-                                        ellipsis(&k.subject, 26),
-                                        k.status.as_deref().unwrap_or("?")
-                                    ))
-                                    .color(color),
-                                );
-                                if let Some(o) = &k.owner_name {
-                                    ui.label(egui::RichText::new(ellipsis(o, 14)).small().color(egui::Color32::GRAY));
-                                }
-                            });
-                        }
-                        if view.team_tasks.is_empty() {
-                            ui.label(egui::RichText::new("（无任务记录）").weak());
-                        }
-                    });
-                } else if self.view_mode == ViewMode::Trajectory {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let view = self.core.view();
-                        let mut tools = 0;
-                        for m in &view.messages {
-                            if m.role != "tool" {
-                                continue;
-                            }
-                            tools += 1;
-                            let name = m.tool_name.as_deref().unwrap_or("?");
-                            ui.collapsing(
-                                egui::RichText::new(format!(
-                                    "#{tools} 🔧 {}",
-                                    ellipsis(name, 36)
-                                ))
-                                .color(egui::Color32::from_rgb(150, 200, 255)),
-                                |ui| {
-                                    if let Some(a) = &m.tool_args {
-                                        ui.monospace(ellipsis(a, 400));
-                                    }
-                                    if let Some(r) = &m.tool_result {
-                                        ui.monospace(ellipsis(r, 400));
-                                    }
-                                },
+                            ui.label(
+                                egui::RichText::new(format!("第 {r} 轮"))
+                                    .size(11.5)
+                                    .color(TEXT_DIM),
                             );
                         }
-                        if tools == 0 {
-                            ui.label(egui::RichText::new("（本会话暂无工具调用记录）").weak());
-                        }
-                    });
-                } else {
-                    // 上下文视图
-                    let view = self.core.view();
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("上下文窗口").weak());
-                    ui.label(format!(
-                        "窗口: {}",
-                        view.context_window
-                            .map(|w| format!("{w} tokens"))
-                            .unwrap_or_else(|| "（无 request/context 事件）".into())
-                    ));
-                    ui.label(format!("模型: {}", view.model.as_deref().unwrap_or("（未知）")));
-                    ui.label(format!("事件游标: {}", view.cursor));
-                    ui.label(format!(
-                        "折叠消息: {} 条 | 流式草稿: {} 字",
-                        view.messages.len(),
-                        view.streaming_text.len()
-                    ));
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("说明：compaction 压缩后 request/context 会刷新窗口值；手动 /compact（web 端）可回收旧历史 tokens。").small().color(egui::Color32::GRAY));
-                }
-            } else {
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    let view = self.core.view();
-                    if view.messages.is_empty() && view.streaming_text.is_empty() {
-                        ui.label(egui::RichText::new("开始对话 — 输入并按 Enter 发送").weak());
-                    }
-                    for m in &view.messages {
-                        if m.injected {
-                            continue;
-                        }
-                        match m.role.as_str() {
-                            "user" => {
-                                ui.label(
-                                    egui::RichText::new(format!("> {}", ellipsis(&m.text, 200)))
-                                        .background_color(egui::Color32::from_gray(40)),
-                                );
-                            }
-                            "assistant" => {
-                                ui.label(ellipsis(&m.text, 400));
-                            }
-                            "tool" => {
-                                let name = m.tool_name.as_deref().unwrap_or("?");
-                                let result = m.tool_result.as_deref().unwrap_or("");
-                                ui.collapsing(format!("🔧 {name}"), |ui| {
-                                    if let Some(a) = &m.tool_args {
-                                        ui.monospace(ellipsis(a, 200));
-                                    }
-                                    if !result.is_empty() {
-                                        ui.monospace(ellipsis(result, 300));
-                                    }
-                                });
-                            }
-                            _ => {}
-                        }
-                        ui.add_space(2.0);
-                    }
-                    if !view.streaming_text.is_empty() {
+                    } else {
                         ui.label(
-                            egui::RichText::new(&view.streaming_text)
-                                .color(egui::Color32::LIGHT_GREEN),
+                            egui::RichText::new("无活动 goal")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
                         );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (label, color) = match &self.conn {
+                            ConnState::Ok => ("已连接", GREEN),
+                            ConnState::Connecting => ("连接中", YELLOW),
+                            ConnState::Down(_) => ("已断开", RED),
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("● {label}"))
+                                .size(11.5)
+                                .color(color),
+                        );
+                        if let Some(sid) = &self.current_sid {
+                            let short = &sid[..8.min(sid.len())];
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .rounding(egui::Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("会话 {short}"))
+                                            .size(11.0)
+                                            .color(TEXT_DIM)
+                                            .monospace(),
+                                    );
+                                });
+                        }
+                    });
                 });
-            } // else: Chat 分支闭合
-        });
-
-        // 底部输入行
-        egui::TopBottomPanel::bottom("composer").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(">");
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.composer).desired_width(f32::INFINITY),
-                );
-                if resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    && !self.composer.trim().is_empty()
-                {
-                    let text = std::mem::take(&mut self.composer);
-                    self.send_message(&text);
-                }
             });
-        });
 
-        // 通知/错误横幅
+        // ── 多窗口 tab 条 ──
+        if !self.open_tabs.is_empty() {
+            let snapshot: Vec<(String, String, bool)> = self
+                .open_tabs
+                .iter()
+                .map(|sid_s| {
+                    let is_active = self.current_sid.as_deref() == Some(sid_s.as_str());
+                    let title = self
+                        .sessions
+                        .iter()
+                        .find(|x| x.session_id == *sid_s)
+                        .and_then(|x| x.cwd.clone())
+                        .and_then(|c| c.split('/').filter(|s| !s.is_empty()).next_back().map(String::from))
+                        .unwrap_or_else(|| sid_s[..8.min(sid_s.len())].to_string());
+                    (sid_s.clone(), title, is_active)
+                })
+                .collect();
+            let mut activate: Option<String> = None;
+            let mut close_tab: Option<String> = None;
+            egui::TopBottomPanel::top("session_tabs")
+                .frame(
+                    egui::Frame::none()
+                        .fill(BG)
+                        .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::horizontal()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (sid_s, title, is_active) in &snapshot {
+                                    let fill = if *is_active { ACCENT_DIM } else { BG_CARD };
+                                    let stroke = if *is_active {
+                                        egui::Stroke::new(1.0, ACCENT)
+                                    } else {
+                                        egui::Stroke::new(1.0, BORDER)
+                                    };
+                                    egui::Frame::none()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .rounding(egui::Rounding::same(7.0))
+                                        .inner_margin(egui::Margin::symmetric(9.0, 4.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let title_text =
+                                                    egui::RichText::new(ellipsis(title, 14))
+                                                        .size(12.0)
+                                                        .color(if *is_active {
+                                                            egui::Color32::WHITE
+                                                        } else {
+                                                            TEXT_DIM
+                                                        });
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(title_text)
+                                                            .sense(egui::Sense::click()),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    activate = Some(sid_s.clone());
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("×")
+                                                                .size(12.0)
+                                                                .color(TEXT_MUTED),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_text("关闭标签")
+                                                    .clicked()
+                                                {
+                                                    close_tab = Some(sid_s.clone());
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                        });
+                });
+            if let Some(sid) = activate {
+                if self.current_sid.as_deref() != Some(sid.as_str()) {
+                    self.switch_session(&sid);
+                }
+            }
+            if let Some(sid) = close_tab {
+                self.open_tabs.retain(|s| s != &sid);
+                if self.current_sid.as_deref() == Some(sid.as_str()) {
+                    if let Some(next) = self.open_tabs.last().cloned() {
+                        self.switch_session(&next);
+                    } else {
+                        self.current_sid = None;
+                        self.current_cwd = None;
+                        self.core = Folder::new();
+                    }
+                }
+            }
+        }
+
+        // （输入框在中央对话视图中：屏幕中间、6~7 行高度）
+
+        // ── 通知 / 错误横幅 ──
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notice")
-                .exact_height(24.0)
-                .show_separator_line(false)
+                .frame(
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(44, 38, 18))
+                        .inner_margin(egui::Margin::symmetric(16.0, 5.0)),
+                )
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(&self.notice).color(egui::Color32::YELLOW));
+                    ui.label(egui::RichText::new(&self.notice).size(12.0).color(YELLOW));
                 });
         }
         if !self.error.is_empty() {
             egui::TopBottomPanel::bottom("error")
-                .exact_height(24.0)
-                .show_separator_line(false)
+                .frame(
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(48, 22, 24))
+                        .inner_margin(egui::Margin::symmetric(16.0, 5.0)),
+                )
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(&self.error).color(egui::Color32::RED));
+                    ui.label(egui::RichText::new(&self.error).size(12.0).color(RED));
                 });
         }
+
+        // ── 左会话栏 ──
+        egui::SidePanel::left("sessions")
+            .resizable(true)
+            .default_width(248.0)
+            .min_width(200.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(12.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("会话").size(14.0).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}", self.sessions.len()))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                let sessions_snapshot: Vec<(String, Option<String>, bool, Option<u64>)> = self
+                    .sessions
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.session_id.clone(),
+                            s.cwd.clone(),
+                            s.running,
+                            s.updated_at,
+                        )
+                    })
+                    .collect();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let buckets = ["今天", "昨天", "最近 7 天", "更早"];
+                let mut grouped: Vec<(&str, Vec<usize>)> =
+                    buckets.iter().map(|b| (*b, Vec::new())).collect();
+                for (i, item) in sessions_snapshot.iter().enumerate() {
+                    let bucket = session_bucket(item.3, now_ms);
+                    if let Some((_, list)) = grouped.iter_mut().find(|(b, _)| *b == bucket) {
+                        list.push(i);
+                    }
+                }
+                let mut switch_to: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if sessions_snapshot.is_empty() {
+                            ui.label(egui::RichText::new("暂无会话").size(12.0).color(TEXT_MUTED));
+                        }
+                        for (bucket_name, idxs) in &grouped {
+                            if idxs.is_empty() {
+                                continue;
+                            }
+                            let limit = self
+                                .session_group_show
+                                .get(*bucket_name)
+                                .copied()
+                                .unwrap_or(20);
+                            let shown = limit.min(idxs.len());
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(*bucket_name)
+                                        .size(10.5)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{}", idxs.len()))
+                                        .size(10.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.add_space(2.0);
+                            for i in &idxs[..shown] {
+                                let (sid_s, cwd_s, running_s, _) = &sessions_snapshot[*i];
+                                let is_current =
+                                    self.current_sid.as_deref() == Some(sid_s.as_str());
+                                let name = cwd_s
+                                    .as_deref()
+                                    .and_then(|c| c.split('/').filter(|x| !x.is_empty()).next_back())
+                                    .unwrap_or("会话");
+                                let short = if sid_s.len() > 8 {
+                                    &sid_s[sid_s.len() - 8..]
+                                } else {
+                                    sid_s.as_str()
+                                };
+                                let fill = if is_current {
+                                    egui::Color32::from_rgb(33, 43, 72)
+                                } else {
+                                    BG_CARD
+                                };
+                                let stroke = if is_current {
+                                    egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 104, 190))
+                                } else {
+                                    egui::Stroke::new(1.0, BORDER)
+                                };
+                                ui.push_id(sid_s, |ui| {
+                                    egui::Frame::none()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .rounding(egui::Rounding::same(9.0))
+                                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let dot_color =
+                                                    if *running_s { GREEN } else { TEXT_MUTED };
+                                                ui.label(
+                                                    egui::RichText::new(if *running_s {
+                                                        "●"
+                                                    } else {
+                                                        "○"
+                                                    })
+                                                    .size(10.0)
+                                                    .color(dot_color),
+                                                );
+                                                let name_color = if is_current {
+                                                    egui::Color32::WHITE
+                                                } else {
+                                                    TEXT
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(ellipsis(name, 13))
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(name_color),
+                                                        )
+                                                        .sense(egui::Sense::click()),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    switch_to = Some(sid_s.clone());
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("档")
+                                                                        .size(10.5)
+                                                                        .color(TEXT_MUTED),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text("归档此会话")
+                                                            .clicked()
+                                                        {
+                                                            self.workspace_archive(&sid_s.clone());
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("顶")
+                                                                        .size(10.5)
+                                                                        .color(TEXT_MUTED),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text("置顶此会话")
+                                                            .clicked()
+                                                        {
+                                                            self.workspace_pin(&sid_s.clone());
+                                                        }
+                                                        ui.label(
+                                                            egui::RichText::new(short)
+                                                                .size(10.0)
+                                                                .color(TEXT_MUTED)
+                                                                .monospace(),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                });
+                                ui.add_space(5.0);
+                            }
+                            if idxs.len() > shown {
+                                let remain = idxs.len() - shown;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(format!(
+                                                "展开更多（还有 {remain} 个）"
+                                            ))
+                                            .size(11.5)
+                                            .color(egui::Color32::from_rgb(160, 180, 240)),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.session_group_show.insert(*bucket_name, shown + 30);
+                                }
+                            }
+                        }
+                    });
+                if let Some(sid) = switch_to {
+                    self.switch_session(&sid);
+                }
+            });
+
+        // ── 右状态面板 ──
+        egui::SidePanel::right("status")
+            .resizable(true)
+            .default_width(300.0)
+            .min_width(240.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(12.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        section_label(ui, "GOAL");
+                        match &self.goal {
+                            Some(g) => {
+                                egui::Frame::none()
+                                    .fill(BG_CARD)
+                                    .stroke(egui::Stroke::new(1.0, BORDER))
+                                    .rounding(egui::Rounding::same(9.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&g.objective)
+                                                .size(12.5)
+                                                .color(TEXT),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            if let Some(p) = &g.phase {
+                                                chip(
+                                                    ui,
+                                                    p,
+                                                    YELLOW,
+                                                    egui::Color32::from_rgb(52, 44, 18),
+                                                );
+                                            }
+                                            if let Some(r) = g.rounds_started {
+                                                ui.label(
+                                                    egui::RichText::new(format!("第 {r} 轮"))
+                                                        .size(11.0)
+                                                        .color(TEXT_DIM),
+                                                );
+                                            }
+                                        });
+                                    });
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("暂无活动 goal")
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        section_label(ui, "子代理");
+                        let subs = self.core.view().subagents.clone();
+                        if subs.is_empty() {
+                            ui.label(egui::RichText::new("无").size(12.0).color(TEXT_MUTED));
+                        } else {
+                            for s in &subs {
+                                ui.horizontal(|ui| {
+                                    let color = match s.state.as_deref() {
+                                        Some("running") | Some("active") => GREEN,
+                                        Some("done") | Some("completed") => TEXT_DIM,
+                                        _ => YELLOW,
+                                    };
+                                    ui.label(egui::RichText::new("●").size(9.0).color(color));
+                                    ui.label(
+                                        egui::RichText::new(ellipsis(&s.label, 22))
+                                            .size(12.0)
+                                            .color(TEXT),
+                                    );
+                                    if let Some(st) = &s.state {
+                                        ui.label(
+                                            egui::RichText::new(ellipsis(st, 14))
+                                                .size(10.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+
+                        // 待审批（remote waterfall 实时入队，带 允许/拒绝 按钮）
+                        let has_remote = !self.remote_approvals.is_empty();
+                        let local_approvals = self.core.view().pending_approvals.clone();
+                        let has_local = !local_approvals.is_empty();
+                        if has_remote || has_local {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "待审批 · {}",
+                                    self.remote_approvals.len() + local_approvals.len()
+                                ))
+                                .size(11.0)
+                                .strong()
+                                .color(YELLOW),
+                            );
+                            if has_remote {
+                                let snapshot: Vec<bridge::ApprovalPending> =
+                                    self.remote_approvals.clone();
+                                for a in &snapshot {
+                                    egui::Frame::none()
+                                        .fill(egui::Color32::from_rgb(44, 38, 18))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgb(92, 74, 28),
+                                        ))
+                                        .rounding(egui::Rounding::same(9.0))
+                                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(ellipsis(
+                                                    &format!(
+                                                        "{} · {}",
+                                                        a.tool_name,
+                                                        a.reason.as_deref().unwrap_or("")
+                                                    ),
+                                                    38,
+                                                ))
+                                                .size(12.0)
+                                                .color(TEXT),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("允许")
+                                                                .size(12.0)
+                                                                .color(egui::Color32::WHITE),
+                                                        )
+                                                        .fill(egui::Color32::from_rgb(35, 120, 68))
+                                                        .rounding(egui::Rounding::same(6.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.approval_answer(&a.event_id, true);
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("拒绝")
+                                                                .size(12.0)
+                                                                .color(egui::Color32::WHITE),
+                                                        )
+                                                        .fill(egui::Color32::from_rgb(130, 46, 46))
+                                                        .rounding(egui::Rounding::same(6.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.approval_answer(&a.event_id, false);
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                            for a in &local_approvals {
+                                ui.label(
+                                    egui::RichText::new(ellipsis(
+                                        &format!(
+                                            "{} · {}",
+                                            a.tool_name,
+                                            a.reason.as_deref().unwrap_or("")
+                                        ),
+                                        34,
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_DIM),
+                                );
+                            }
+                            if !has_remote {
+                                ui.label(
+                                    egui::RichText::new("会话级审批请在 web 端决定")
+                                        .size(10.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+
+                        // 待提问
+                        let questions = self.core.view().pending_questions.clone();
+                        if !questions.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(format!("待提问 · {}", questions.len()))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(YELLOW),
+                            );
+                            for q in &questions {
+                                ui.label(
+                                    egui::RichText::new(ellipsis(&q.text, 44))
+                                        .size(12.0)
+                                        .color(TEXT),
+                                );
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        section_label(ui, "队列");
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 条消息",
+                                self.core.view().messages.len()
+                            ))
+                            .size(12.0)
+                            .color(TEXT_DIM),
+                        );
+
+                        // WORKSPACE
+                        ui.add_space(10.0);
+                        section_label(ui, "WORKSPACE");
+                        for w in &self.workspaces {
+                            egui::Frame::none()
+                                .fill(BG_CARD)
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} · {} 会话",
+                                            ellipsis(&w.title, 18),
+                                            w.session_ids.len()
+                                        ))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(170, 194, 255)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(ellipsis(&w.path, 38))
+                                            .size(10.5)
+                                            .color(TEXT_MUTED)
+                                            .monospace(),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                        }
+                        if self.workspaces.is_empty() {
+                            ui.label(
+                                egui::RichText::new("无工作区")
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        if self.archived_count > 0 || self.pinned_count > 0 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "归档 {} · 置顶 {}",
+                                    self.archived_count, self.pinned_count
+                                ))
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                            );
+                        }
+
+                        // SKILLS
+                        ui.add_space(10.0);
+                        let loaded_n = self.skills.iter().filter(|s| s.loaded).count();
+                        section_label(ui, &format!("SKILLS · {loaded_n}/{}", self.skills.len()));
+                        if self.skills.is_empty() {
+                            ui.label(
+                                egui::RichText::new("无技能或端点不可用")
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("skills_scroll")
+                                .max_height(170.0)
+                                .show(ui, |ui| {
+                                    for i in 0..self.skills.len() {
+                                        let (name, loaded) = {
+                                            let s = &self.skills[i];
+                                            (s.name.clone(), s.loaded)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            let (mark, color) = if loaded {
+                                                ("●", GREEN)
+                                            } else {
+                                                ("○", TEXT_MUTED)
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(mark)
+                                                    .size(9.0)
+                                                    .color(color),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(ellipsis(&name, 22))
+                                                    .size(12.0)
+                                                    .color(if loaded { TEXT } else { TEXT_DIM }),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let action = if loaded { "卸载" } else { "加载" };
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(action)
+                                                                    .size(11.0),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.skill_toggle(&name, loaded);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                        }
+
+                        // JOBS
+                        ui.add_space(10.0);
+                        section_label(ui, &format!("JOBS · {}", self.jobs.len()));
+                        if self.jobs.is_empty() {
+                            ui.label(
+                                egui::RichText::new("无任务或端点不可用")
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("jobs_scroll")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    for i in 0..self.jobs.len() {
+                                        let (job_id, kind, state) = {
+                                            let j = &self.jobs[i];
+                                            (j.job_id.clone(), j.kind.clone(), j.state.clone())
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    kind.as_deref().unwrap_or("job"),
+                                                )
+                                                .size(12.0)
+                                                .color(TEXT),
+                                            );
+                                            if let Some(st) = &state {
+                                                ui.label(
+                                                    egui::RichText::new(ellipsis(st, 14))
+                                                        .size(10.5)
+                                                        .color(TEXT_DIM),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if !self.job_action_busy
+                                                        && ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("终止")
+                                                                        .size(11.0)
+                                                                        .color(RED),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        self.job_kill(&job_id);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        // ── 中央面板（必须最后注册） ──
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::same(0.0)),
+            )
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(16.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (m, label) in [
+                                (ViewMode::Chat, "对话"),
+                                (ViewMode::Trajectory, "轨迹"),
+                                (ViewMode::Team, "专家团"),
+                                (ViewMode::Context, "上下文"),
+                            ] {
+                                let active = self.view_mode == m;
+                                let btn = if active {
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_DIM)
+                                    .stroke(egui::Stroke::new(1.0, ACCENT))
+                                    .rounding(egui::Rounding::same(8.0))
+                                } else {
+                                    egui::Button::new(
+                                        egui::RichText::new(label).size(12.5).color(TEXT_DIM),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .rounding(egui::Rounding::same(8.0))
+                                };
+                                if ui.add(btn).clicked() {
+                                    self.view_mode = m;
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(mo) = &self.core.view().model {
+                                    ui.label(
+                                        egui::RichText::new(ellipsis(mo, 30))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED)
+                                            .monospace(),
+                                    );
+                                }
+                            });
+                        });
+                    });
+                ui.separator();
+                let mode = self.view_mode;
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+                    .show(ui, |ui| match mode {
+                        ViewMode::Chat => self.draw_chat_view(ui),
+                        ViewMode::Trajectory => self.draw_trajectory_view(ui),
+                        ViewMode::Context => self.draw_context_view(ui),
+                        ViewMode::Team => self.draw_team_view(ui),
+                    });
+            });
     }
+
+    /// 对话视图：最近 30 条消息（可加载更早）+ 居中大输入框（6~7 行，屏幕中间）。
+    fn draw_chat_view(&mut self, ui: &mut egui::Ui) {
+        let total_count = self
+            .core
+            .view()
+            .messages
+            .iter()
+            .filter(|m| !m.injected)
+            .count();
+        let visible_count = self.chat_visible_count;
+        let total_h = ui.available_height();
+        let composer_h = 176.0; // ≈ 6~7 行文字 + 底部工具行
+        let msg_h = ((total_h - composer_h - 30.0) * 0.52).max(140.0);
+        let mut want_more = false;
+        {
+            let view = self.core.view();
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), msg_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let display_msgs: Vec<_> = view
+                                .messages
+                                .iter()
+                                .filter(|m| !m.injected)
+                                .collect();
+                            let total = display_msgs.len();
+                            let skip = total.saturating_sub(visible_count);
+                            if skip > 0 {
+                                ui.vertical_centered(|ui| {
+                                    let step = skip.min(30);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(format!(
+                                                    "↑ 加载更早的 {step} 条（还有 {skip} 条更早消息）"
+                                                ))
+                                                .size(12.0)
+                                                .color(egui::Color32::from_rgb(186, 200, 255)),
+                                            )
+                                            .fill(egui::Color32::from_rgb(32, 40, 66))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                egui::Color32::from_rgb(62, 82, 140),
+                                            ))
+                                            .rounding(egui::Rounding::same(8.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        want_more = true;
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
+                            if total == 0 && view.streaming_text.is_empty() {
+                                ui.add_space(36.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("开始对话")
+                                            .size(20.0)
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "在下方输入框输入消息，按 Enter 发送",
+                                        )
+                                        .size(12.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                            }
+                            for m in &display_msgs[skip..] {
+                                match m.role.as_str() {
+                                    "user" => {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Min),
+                                            |ui| {
+                                                let max_w = (ui.available_width() * 0.70).max(200.0);
+                                                egui::Frame::none()
+                                                    .fill(egui::Color32::from_rgb(37, 49, 86))
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0,
+                                                        egui::Color32::from_rgb(62, 82, 140),
+                                                    ))
+                                                    .rounding(egui::Rounding::same(12.0))
+                                                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                                                    .show(ui, |ui| {
+                                                        ui.set_max_width(max_w);
+                                                        ui.label(
+                                                            egui::RichText::new(ellipsis(&m.text, 1200))
+                                                                .size(13.5)
+                                                                .color(TEXT),
+                                                        );
+                                                    });
+                                            },
+                                        );
+                                    }
+                                    "assistant" => {
+                                        let max_w = (ui.available_width() * 0.82).max(240.0);
+                                        egui::Frame::none()
+                                            .fill(BG_CARD)
+                                            .stroke(egui::Stroke::new(1.0, BORDER))
+                                            .rounding(egui::Rounding::same(12.0))
+                                            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(max_w);
+                                                ui.label(
+                                                    egui::RichText::new(ellipsis(&m.text, 2400))
+                                                        .size(13.5)
+                                                        .color(TEXT),
+                                                );
+                                            });
+                                    }
+                                    "tool" => {
+                                        let name = m.tool_name.as_deref().unwrap_or("?");
+                                        egui::Frame::none()
+                                            .fill(egui::Color32::from_rgb(18, 21, 27))
+                                            .stroke(egui::Stroke::new(1.0, BORDER))
+                                            .rounding(egui::Rounding::same(9.0))
+                                            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                egui::CollapsingHeader::new(
+                                                    egui::RichText::new(format!(
+                                                        "工具 · {}",
+                                                        ellipsis(name, 44)
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(TEXT_DIM),
+                                                )
+                                                .id_salt(format!("chat_tool_{}", m.seq))
+                                                .show(ui, |ui| {
+                                                    if let Some(a) = &m.tool_args {
+                                                        ui.label(
+                                                            egui::RichText::new("参数")
+                                                                .size(10.5)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(ellipsis(a, 1200))
+                                                                    .monospace()
+                                                                    .size(12.0)
+                                                                    .color(TEXT_DIM),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    if let Some(r) = &m.tool_result {
+                                                        ui.label(
+                                                            egui::RichText::new("结果")
+                                                                .size(10.5)
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(ellipsis(r, 1600))
+                                                                    .monospace()
+                                                                    .size(12.0)
+                                                                    .color(TEXT_DIM),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                    }
+                                    _ => {}
+                                }
+                                ui.add_space(8.0);
+                            }
+                            if !view.streaming_text.is_empty() {
+                                let max_w = (ui.available_width() * 0.82).max(240.0);
+                                egui::Frame::none()
+                                    .fill(BG_CARD)
+                                    .stroke(egui::Stroke::new(1.0, ACCENT))
+                                    .rounding(egui::Rounding::same(12.0))
+                                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(max_w);
+                                        ui.label(
+                                            egui::RichText::new(format!("{}▌", &view.streaming_text))
+                                                .size(13.5)
+                                                .color(egui::Color32::from_rgb(196, 210, 255)),
+                                        );
+                                    });
+                            }
+                        });
+                },
+            );
+        }
+        if want_more {
+            self.chat_visible_count += 30;
+        }
+
+        // ── 居中大输入框（屏幕中间、约 6~7 行文字高度）──
+        ui.add_space(10.0);
+        let avail_w = ui.available_width();
+        let box_w = (avail_w * 0.86).clamp(360.0, 780.0);
+        let pad = ((avail_w - box_w) / 2.0).max(0.0);
+        let mut send_text: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.allocate_ui_with_layout(
+                egui::vec2(box_w, composer_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::none()
+                        .fill(BG_INPUT)
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 84, 122)))
+                        .rounding(egui::Rounding::same(14.0))
+                        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(box_w - 28.0);
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut self.composer)
+                                    .hint_text("输入消息…  Enter 发送 · Shift+Enter 换行")
+                                    .frame(false)
+                                    .desired_rows(6)
+                                    .desired_width(f32::INFINITY)
+                                    .font(egui::FontId::proportional(14.0)),
+                            );
+                            let enter_send = resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                });
+                            if enter_send && !self.composer.trim().is_empty() {
+                                send_text = Some(
+                                    std::mem::take(&mut self.composer)
+                                        .trim_end()
+                                        .to_string(),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "显示最近 {} / {} 条消息",
+                                        visible_count.min(total_count),
+                                        total_count
+                                    ))
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let can_send = !self.composer.trim().is_empty();
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new("发送  Enter")
+                                                .size(12.5)
+                                                .color(if can_send {
+                                                    egui::Color32::WHITE
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
+                                        )
+                                        .fill(if can_send { ACCENT } else { BG_CARD })
+                                        .stroke(egui::Stroke::NONE)
+                                        .rounding(egui::Rounding::same(8.0))
+                                        .min_size(egui::vec2(92.0, 28.0));
+                                        if ui.add_enabled(can_send, btn).clicked() {
+                                            send_text =
+                                                Some(std::mem::take(&mut self.composer));
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                },
+            );
+            ui.add_space(pad);
+        });
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new("输入框位于屏幕中央 · Enter 发送 · Shift+Enter 换行")
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+            );
+        });
+        if let Some(text) = send_text {
+            self.send_message(&text);
+        }
+    }
+
+    /// 轨迹视图：工具调用链折叠卡片。
+    fn draw_trajectory_view(&self, ui: &mut egui::Ui) {
+        let view = self.core.view();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let tools: Vec<_> = view
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .collect();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("工具调用轨迹").size(16.0).strong().color(TEXT));
+                    chip(ui, &format!("{} 次调用", tools.len()), ACCENT, ACCENT_DIM);
+                });
+                ui.add_space(10.0);
+                if tools.is_empty() {
+                    ui.label(
+                        egui::RichText::new("本会话暂无工具调用记录")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                for (i, m) in tools.iter().enumerate() {
+                    let name = m.tool_name.as_deref().unwrap_or("?");
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .rounding(egui::Rounding::same(9.0))
+                        .inner_margin(egui::Margin::symmetric(11.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            egui::CollapsingHeader::new(
+                                egui::RichText::new(format!(
+                                    "#{}  {}",
+                                    i + 1,
+                                    ellipsis(name, 48)
+                                ))
+                                .size(12.5)
+                                .color(egui::Color32::from_rgb(176, 198, 255)),
+                            )
+                            .id_salt(format!("traj_{}", m.seq))
+                            .show(ui, |ui| {
+                                if let Some(a) = &m.tool_args {
+                                    ui.label(
+                                        egui::RichText::new("参数")
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(ellipsis(a, 1600))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(TEXT_DIM),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if let Some(r) = &m.tool_result {
+                                    ui.label(
+                                        egui::RichText::new("结果")
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(ellipsis(r, 2400))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(TEXT_DIM),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    /// 专家团视图：成员卡片 + 进行中任务 + 已完成任务折叠分组。
+    fn draw_team_view(&self, ui: &mut egui::Ui) {
+        let view = self.core.view();
+        let members = view.team_members.clone();
+        let tasks = view.team_tasks.clone();
+        let enabled = view.team_enabled;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("专家团").size(16.0).strong().color(TEXT));
+                    if enabled {
+                        chip(ui, "启用中", GREEN, egui::Color32::from_rgb(22, 48, 32));
+                    } else {
+                        chip(ui, "未启用", TEXT_DIM, BG_CARD);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 成员 · {} 任务",
+                                members.len(),
+                                tasks.len()
+                            ))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                section_label(ui, &format!("成员 · {}", members.len()));
+                if members.is_empty() {
+                    ui.label(
+                        egui::RichText::new("无成员记录")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    for m in &members {
+                        let (phase_color, phase_bg) = match m.phase.as_deref() {
+                            Some("active") | Some("running") => {
+                                (GREEN, egui::Color32::from_rgb(22, 48, 32))
+                            }
+                            Some("done") | Some("completed") => (TEXT_DIM, BG_CARD),
+                            _ => (YELLOW, egui::Color32::from_rgb(50, 42, 18)),
+                        };
+                        egui::Frame::none()
+                            .fill(BG_CARD)
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .rounding(egui::Rounding::same(9.0))
+                            .inner_margin(egui::Margin::symmetric(11.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&m.name)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    chip(
+                                        ui,
+                                        m.phase.as_deref().unwrap_or("?"),
+                                        phase_color,
+                                        phase_bg,
+                                    );
+                                    if let Some(p) = &m.provider {
+                                        ui.label(
+                                            egui::RichText::new(ellipsis(p, 18))
+                                                .size(10.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                });
+                                if let Some(e) = &m.error {
+                                    ui.label(
+                                        egui::RichText::new(ellipsis(e, 90))
+                                            .size(11.0)
+                                            .color(RED),
+                                    );
+                                }
+                            });
+                        ui.add_space(5.0);
+                    }
+                }
+                ui.add_space(8.0);
+                let active: Vec<_> = tasks
+                    .iter()
+                    .filter(|k| k.status.as_deref() != Some("completed"))
+                    .collect();
+                let completed: Vec<_> = tasks
+                    .iter()
+                    .filter(|k| k.status.as_deref() == Some("completed"))
+                    .collect();
+                section_label(ui, &format!("进行中 / 待办 · {}", active.len()));
+                if active.is_empty() {
+                    ui.label(
+                        egui::RichText::new("无进行中任务")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                for k in &active {
+                    let (mark, color, bg) = match k.status.as_deref() {
+                        Some("in_progress") => ("▶", GREEN, egui::Color32::from_rgb(22, 48, 32)),
+                        _ => ("○", YELLOW, egui::Color32::from_rgb(50, 42, 18)),
+                    };
+                    egui::Frame::none()
+                        .fill(BG_CARD)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .rounding(egui::Rounding::same(9.0))
+                        .inner_margin(egui::Margin::symmetric(11.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(mark).size(11.0).color(color));
+                                ui.label(
+                                    egui::RichText::new(&k.subject).size(12.5).color(TEXT),
+                                );
+                                chip(ui, k.status.as_deref().unwrap_or("?"), color, bg);
+                                if let Some(o) = &k.owner_name {
+                                    ui.label(
+                                        egui::RichText::new(ellipsis(o, 18))
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                    ui.add_space(5.0);
+                }
+                ui.add_space(8.0);
+                if !completed.is_empty() {
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!("已完成 · {}", completed.len()))
+                            .size(12.5)
+                            .color(TEXT_DIM),
+                    )
+                    .id_salt("team_completed")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for k in &completed {
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(22, 25, 32))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("✓").size(11.0).color(GREEN),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(ellipsis(&k.subject, 80))
+                                                .size(12.0)
+                                                .color(TEXT_DIM),
+                                        );
+                                        if let Some(o) = &k.owner_name {
+                                            ui.label(
+                                                egui::RichText::new(ellipsis(o, 18))
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+                }
+            });
+    }
+
+    /// 上下文视图：窗口/模型/游标/折叠统计卡片。
+    fn draw_context_view(&self, ui: &mut egui::Ui) {
+        let view = self.core.view();
+        let window = view
+            .context_window
+            .map(|w| format!("{w} tokens"))
+            .unwrap_or_else(|| "（无 request/context 事件）".into());
+        let model = view.model.clone().unwrap_or_else(|| "（未知）".into());
+        let rows = [
+            ("上下文窗口", window),
+            ("模型", model),
+            ("事件游标", view.cursor.to_string()),
+            ("折叠消息", format!("{} 条", view.messages.len())),
+            ("流式草稿", format!("{} 字", view.streaming_text.chars().count())),
+            ("待审批", view.pending_approvals.len().to_string()),
+            ("子代理", view.subagents.len().to_string()),
+            (
+                "专家团成员 / 任务",
+                format!("{} / {}", view.team_members.len(), view.team_tasks.len()),
+            ),
+        ];
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("上下文").size(16.0).strong().color(TEXT));
+                    if view.running {
+                        chip(ui, "运行中", GREEN, egui::Color32::from_rgb(22, 48, 32));
+                    }
+                });
+                ui.add_space(10.0);
+                egui::Frame::none()
+                    .fill(BG_CARD)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .rounding(egui::Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for (k, val) in &rows {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(140.0, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(*k)
+                                                .size(12.0)
+                                                .color(TEXT_DIM),
+                                        );
+                                    },
+                                );
+                                ui.label(egui::RichText::new(val).size(12.5).color(TEXT));
+                            });
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "compaction 压缩后 request/context 会刷新窗口值；在 web 端输入 /compact 可手动回收旧历史 tokens。",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+            });
+    }
+}
+
+// ── 设计令牌（现代深色：分层炭黑底 + 靛蓝强调） ──
+const BG: egui::Color32 = egui::Color32::from_rgb(15, 17, 22);
+const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(21, 24, 30);
+const BG_CARD: egui::Color32 = egui::Color32::from_rgb(28, 32, 41);
+const BG_INPUT: egui::Color32 = egui::Color32::from_rgb(12, 14, 18);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(43, 48, 60);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(230, 233, 239);
+const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(144, 152, 168);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(94, 102, 118);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(108, 140, 255);
+const ACCENT_DIM: egui::Color32 = egui::Color32::from_rgb(43, 56, 108);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
+const YELLOW: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
+const RED: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
+
+/// 会话时间分组：今天 / 昨天 / 最近 7 天 / 更早（updatedAt 自动识别 ms/s）。
+fn session_bucket(updated_at: Option<u64>, now_ms: u64) -> &'static str {
+    let Some(ts) = updated_at else {
+        return "更早";
+    };
+    let ms = if ts > 100_000_000_000 {
+        ts
+    } else {
+        ts.saturating_mul(1000)
+    };
+    let diff_secs = now_ms.saturating_sub(ms) / 1000;
+    if diff_secs < 86_400 {
+        "今天"
+    } else if diff_secs < 172_800 {
+        "昨天"
+    } else if diff_secs < 604_800 {
+        "最近 7 天"
+    } else {
+        "更早"
+    }
+}
+
+/// 小标签胶囊（状态/阶段）。
+fn chip(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(10.5).color(fg));
+        });
+}
+
+/// 小节标题（右栏统一风格）。
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.0)
+            .strong()
+            .color(TEXT_MUTED),
+    );
+    ui.add_space(2.0);
 }
 
 fn ellipsis(s: &str, max: usize) -> String {
@@ -1297,5 +2303,25 @@ fn ellipsis(s: &str, max: usize) -> String {
     } else {
         let head: String = s.chars().take(max).collect();
         format!("{head}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_bucket;
+
+    #[test]
+    fn session_bucket_time_groups() {
+        let now = 1_800_000_000_000u64; // ms
+        assert_eq!(session_bucket(Some(now - 3_600_000), now), "今天");
+        assert_eq!(session_bucket(Some(now - 90_000_000), now), "昨天");
+        assert_eq!(session_bucket(Some(now - 300_000_000), now), "最近 7 天");
+        assert_eq!(session_bucket(Some(now - 900_000_000), now), "更早");
+        assert_eq!(session_bucket(None, now), "更早");
+        // 秒级时间戳自动识别
+        assert_eq!(
+            session_bucket(Some(1_800_000_000 - 3_600), 1_800_000_000_000),
+            "今天"
+        );
     }
 }
