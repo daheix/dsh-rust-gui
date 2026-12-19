@@ -266,7 +266,7 @@ impl DshGatewayClient {
             serde_json::json!({
                 "agentId": agent_id,
                 "ref": { "id": goal_id, "revision": revision },
-                "patch": patch
+                "request": patch
             }),
         )
         .await

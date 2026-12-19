@@ -25,6 +25,35 @@ pub struct ConversationView {
     pub context_window: Option<u64>,
     /// 事件游标（follow 分页用）
     pub cursor: i64,
+    /// 待审批（approval/asked → decided 移除）
+    pub pending_approvals: Vec<ApprovalView>,
+    /// 待提问（question 事件）
+    pub pending_questions: Vec<QuestionView>,
+    /// 子代理描述（subagent/descriptor 事件）
+    pub subagents: Vec<SubagentView>,
+}
+
+/// 待审批项（0.3 会话事件 approval/asked data）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalView {
+    pub id: String,
+    pub tool_name: String,
+    pub reason: Option<String>,
+}
+
+/// 待提问项（ask-user question 事件 data 容错形态）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuestionView {
+    pub id: String,
+    pub text: String,
+}
+
+/// 子代理摘要（subagent/descriptor 事件 data）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubagentView {
+    pub id: String,
+    pub label: String,
+    pub state: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -96,6 +125,103 @@ impl Folder {
             "request/context" => {
                 if let Some(w) = data.pointer("/contextWindow").and_then(Value::as_u64) {
                     self.view.context_window = Some(w);
+                }
+            }
+            // P-approval（0.3 会话事件流）：approval/asked 入队，approval/decided 出队
+            "approval/asked" => {
+                let id = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() {
+                    let av = ApprovalView {
+                        id: id.clone(),
+                        tool_name: data
+                            .get("toolName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?")
+                            .to_string(),
+                        reason: data
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(String::from),
+                    };
+                    if !self
+                        .view
+                        .pending_approvals
+                        .iter()
+                        .any(|a| a.id == id)
+                    {
+                        self.view.pending_approvals.push(av);
+                    }
+                }
+            }
+            "approval/decided" => {
+                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                self.view
+                    .pending_approvals
+                    .retain(|a| a.id != id);
+            }
+            // 待提问（ask-user tool 的 question 形态容错：id+text/question）
+            "question/asked" => {
+                let id = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = data
+                    .get("text")
+                    .or_else(|| data.get("question"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() && !text.is_empty() {
+                    self.view
+                        .pending_questions
+                        .push(QuestionView { id, text });
+                }
+            }
+            "question/answered" | "question/decided" => {
+                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                self.view
+                    .pending_questions
+                    .retain(|q| q.id != id);
+            }
+            // 子代理描述（subagent/descriptor 事件 data 容错：id/agentId + label/name）
+            "subagent/descriptor" | "subagent/catalog" => {
+                let id = data
+                    .get("id")
+                    .or_else(|| data.get("agentId"))
+                    .or_else(|| data.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() {
+                    let sv = SubagentView {
+                        label: data
+                            .get("label")
+                            .or_else(|| data.get("name"))
+                            .or_else(|| data.get("cwd"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&id)
+                            .to_string(),
+                        state: data
+                            .get("state")
+                            .or_else(|| data.get("status"))
+                            .and_then(Value::as_str)
+                            .map(String::from),
+                        id: id.clone(),
+                    };
+                    match self
+                        .view
+                        .subagents
+                        .iter_mut()
+                        .find(|s| s.id == id)
+                    {
+                        Some(existing) => *existing = sv,
+                        None => self.view.subagents.push(sv),
+                    }
                 }
             }
             "user/message" | "assistant/message" => {
@@ -306,6 +432,46 @@ fn extract_text(data: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn approval_asked_decided_lifecycle() {
+        let mut f = Folder::new();
+        f.apply_event(&json!({"type":"approval/asked","seq":10,"data":{"id":"ap1","toolName":"bash","reason":"rm 命令"}}));
+        f.apply_event(&json!({"type":"approval/asked","seq":11,"data":{"id":"ap2","toolName":"write"}}));
+        assert_eq!(f.view().pending_approvals.len(), 2);
+        assert_eq!(f.view().pending_approvals[0].tool_name, "bash");
+        assert_eq!(f.view().pending_approvals[0].reason.as_deref(), Some("rm 命令"));
+        // 重复 asked 不重复入队
+        f.apply_event(&json!({"type":"approval/asked","seq":12,"data":{"id":"ap1","toolName":"bash"}}));
+        assert_eq!(f.view().pending_approvals.len(), 2);
+        // decided 出队
+        f.apply_event(&json!({"type":"approval/decided","seq":13,"data":{"id":"ap1","outcome":"approved"}}));
+        assert_eq!(f.view().pending_approvals.len(), 1);
+        assert_eq!(f.view().pending_approvals[0].id, "ap2");
+    }
+
+    #[test]
+    fn question_lifecycle() {
+        let mut f = Folder::new();
+        f.apply_event(&json!({"type":"question/asked","seq":20,"data":{"id":"q1","text":"选 A 还是 B？"}}));
+        assert_eq!(f.view().pending_questions.len(), 1);
+        assert_eq!(f.view().pending_questions[0].text, "选 A 还是 B？");
+        f.apply_event(&json!({"type":"question/answered","seq":21,"data":{"id":"q1"}}));
+        assert!(f.view().pending_questions.is_empty());
+    }
+
+    #[test]
+    fn subagent_descriptor_upsert() {
+        let mut f = Folder::new();
+        f.apply_event(&json!({"type":"subagent/descriptor","seq":30,"data":{"agentId":"sa1","label":"explorer","state":"running"}}));
+        assert_eq!(f.view().subagents.len(), 1);
+        assert_eq!(f.view().subagents[0].label, "explorer");
+        assert_eq!(f.view().subagents[0].state.as_deref(), Some("running"));
+        // 同 id 更新（upsert）
+        f.apply_event(&json!({"type":"subagent/descriptor","seq":31,"data":{"agentId":"sa1","label":"explorer","state":"done"}}));
+        assert_eq!(f.view().subagents.len(), 1);
+        assert_eq!(f.view().subagents[0].state.as_deref(), Some("done"));
+    }
 
     #[test]
     fn turn_lifecycle_and_messages() {

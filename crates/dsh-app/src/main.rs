@@ -419,7 +419,52 @@ impl DshApp {
                 }
                 ui.separator();
                 ui.label(egui::RichText::new("子代理").weak());
-                ui.label("（M5 接入 subagent.list）");
+                {
+                    let subs = self.core.view().subagents.clone();
+                    if subs.is_empty() {
+                        ui.label(egui::RichText::new("（无）").weak());
+                    }
+                    for s in &subs {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{} {}",
+                                s.state.as_deref().unwrap_or("·"),
+                                ellipsis(&s.label, 18)
+                            ));
+                        });
+                    }
+                }
+                // 待审批（事件流 approval/asked 实时入队）
+                {
+                    let approvals = self.core.view().pending_approvals.clone();
+                    if !approvals.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("待审批 ({})", approvals.len()))
+                                .color(egui::Color32::YELLOW),
+                        );
+                        for a in &approvals {
+                            ui.horizontal(|ui| {
+                                ui.label(ellipsis(&format!("{} {}", a.tool_name, a.reason.as_deref().unwrap_or("")), 22));
+                            });
+                        }
+                        ui.label(egui::RichText::new("（在 web 端或原始会话中决定）").weak().small());
+                    }
+                }
+                // 待提问（事件流 question/asked 实时入队）
+                {
+                    let questions = self.core.view().pending_questions.clone();
+                    if !questions.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("待提问 ({})", questions.len()))
+                                .color(egui::Color32::YELLOW),
+                        );
+                        for q in &questions {
+                            ui.label(ellipsis(&q.text, 40));
+                        }
+                    }
+                }
                 ui.separator();
                 ui.label(egui::RichText::new("队列").weak());
                 ui.label(format!("{} 条消息", self.core.view().messages.len()));
