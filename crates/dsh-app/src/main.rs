@@ -113,6 +113,12 @@ struct DshApp {
     jobs: Vec<bridge::JobSummary>,
     /// 工作区树（右栏 WORKSPACE 面板，mux baseline）
     workspaces: Vec<bridge::WorkspaceSummary>,
+    /// $events 流 clientId（审批应答必需）
+    remote_client_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// 远端待审批（waterfall approval/request，带 eventId 可决定）
+    remote_approvals: Vec<bridge::ApprovalPending>,
+    /// $events 流是否已启动（幂等）
+    events_started: bool,
     archived_count: usize,
     pinned_count: usize,
     /// job 操作进行中（防重复点击）
@@ -145,6 +151,9 @@ impl Default for DshApp {
             workspaces: Vec::new(),
             archived_count: 0,
             pinned_count: 0,
+            remote_client_id: Arc::new(std::sync::Mutex::new(None)),
+            remote_approvals: Vec::new(),
+            events_started: false,
         }
     }
 }
@@ -155,6 +164,9 @@ impl DshApp {
         let tx = self.bridge.sender();
         let client = Arc::clone(&self.client);
         let base_url = self.base_url.clone();
+        let events_started = self.events_started;
+        self.events_started = true;
+        let remote_cid = Arc::clone(&self.remote_client_id);
         self.bridge.spawn_on(async move {
             // 先领 cookie（免 token 两跳：GET / → 303+set-cookie）；缺失则 401
             if let Err(e) = client.bootstrap().await {
@@ -232,6 +244,55 @@ impl DshApp {
                     if let Some(v) = snapshot {
                         let (items, archived, pinned) = parse_workspace_baseline(&v);
                         let _ = ws_tx.send(AppEvent::Workspaces(items, archived, pinned));
+                    }
+                });
+            }
+            // $events 常驻流（审批 waterfall；只启动一次）
+            if !events_started {
+                let ev_tx = tx.clone();
+                let ev_client = client.clone();
+                let ev_base = base_url.clone();
+                let cid = remote_cid;
+                tokio::spawn(async move {
+                    // 等 bootstrap 的 cookie 落位
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let m = dsh_client::MuxStreamClient::new(&ev_base, ev_client.cookie_header());
+                    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                    let _shutdown_keep = shutdown_tx; // 常驻：进程生命周期内不断流
+                    let cid2 = cid.clone();
+                    let ev_tx2 = ev_tx.clone();
+                    let ev_tx3 = ev_tx.clone();
+                    let ev_tx4 = ev_tx;
+                    let r = m
+                        .events_follow(
+                            move |id| {
+                                if let Ok(mut g) = cid2.lock() {
+                                    *g = Some(id.to_string());
+                                }
+                                let _ = ev_tx2.send(AppEvent::EventsReady(id.to_string()));
+                            },
+                            move |event, event_id, _agent, request| {
+                                if event == "approval/request" {
+                                    let pending = bridge::ApprovalPending {
+                                        event_id: event_id.to_string(),
+                                        tool_name: request
+                                            .get("toolName")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or("?")
+                                            .to_string(),
+                                        reason: request
+                                            .get("reason")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(String::from),
+                                    };
+                                    let _ = ev_tx3.send(AppEvent::ApprovalRequested(pending));
+                                }
+                            },
+                            shutdown_rx,
+                        )
+                        .await;
+                    if r.is_err() {
+                        let _ = ev_tx4.send(AppEvent::Notice("events 流断开（审批不可用）".into()));
                     }
                 });
             }
@@ -342,6 +403,23 @@ impl DshApp {
                 self.archived_count = archived.len();
                 self.pinned_count = pinned.len();
             }
+            AppEvent::EventsReady(id) => {
+                if let Ok(mut g) = self.remote_client_id.lock() {
+                    *g = Some(id.to_string());
+                }
+            }
+            AppEvent::ApprovalRequested(pending) => {
+                if !self
+                    .remote_approvals
+                    .iter()
+                    .any(|a| a.event_id == pending.event_id)
+                {
+                    self.remote_approvals.push(pending);
+                }
+            }
+            AppEvent::ApprovalAnswered(msg) => {
+                self.notice = msg;
+            }
             AppEvent::SessionPicked(sid, cwd, _preset) => {
                 self.current_sid = Some(sid.clone());
                 self.current_cwd = cwd;
@@ -440,6 +518,41 @@ impl DshApp {
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Notice(format!("skill {action} 失败: {e}")));
+                }
+            }
+        });
+    }
+
+    /// 审批应答（waterfall → HTTP $events/result）。
+    fn approval_answer(&mut self, event_id: &str, allowed: bool) {
+        let client_id = match self.remote_client_id.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => None,
+        };
+        let Some(client_id) = client_id else {
+            self.notice = "events 流未就绪，无法应答".into();
+            return;
+        };
+        let tx = self.bridge.sender();
+        let client = Arc::clone(&self.client);
+        let event_id = event_id.to_string();
+        let outcome = if allowed { "allowed-once" } else { "rejected" };
+        // 立即从列表移除（乐观 UI）
+        self.remote_approvals.retain(|a| a.event_id != event_id);
+        self.notice = format!("审批 {outcome} 提交中…");
+        self.bridge.spawn_on(async move {
+            match client.remote_event_result(&client_id, &event_id, outcome).await {
+                Ok(v) => {
+                    let ok = v.pointer("/result/ok").and_then(serde_json::Value::as_bool);
+                    let detail = if ok == Some(true) {
+                        "已生效".to_string()
+                    } else {
+                        format!("{}", v).chars().take(80).collect::<String>()
+                    };
+                    let _ = tx.send(AppEvent::ApprovalAnswered(format!("审批 {outcome}：{detail}")));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ApprovalAnswered(format!("审批失败: {e}")));
                 }
             }
         });
@@ -607,21 +720,47 @@ impl DshApp {
                         });
                     }
                 }
-                // 待审批（事件流 approval/asked 实时入队）
+                // 待审批（remote waterfall 实时入队，带 允许/拒绝 按钮）
                 {
-                    let approvals = self.core.view().pending_approvals.clone();
-                    if !approvals.is_empty() {
+                    let has_remote = !self.remote_approvals.is_empty();
+                    let has_local = !self.core.view().pending_approvals.is_empty();
+                    if has_remote || has_local {
                         ui.separator();
                         ui.label(
-                            egui::RichText::new(format!("待审批 ({})", approvals.len()))
-                                .color(egui::Color32::YELLOW),
+                            egui::RichText::new(format!(
+                                "待审批 ({})",
+                                self.remote_approvals.len() + self.core.view().pending_approvals.len()
+                            ))
+                            .color(egui::Color32::YELLOW),
                         );
-                        for a in &approvals {
+                    }
+                    if has_remote {
+                        let snapshot: Vec<bridge::ApprovalPending> = self.remote_approvals.clone();
+                        for a in &snapshot {
                             ui.horizontal(|ui| {
-                                ui.label(ellipsis(&format!("{} {}", a.tool_name, a.reason.as_deref().unwrap_or("")), 22));
+                                ui.label(ellipsis(
+                                    &format!("{} {}", a.tool_name, a.reason.as_deref().unwrap_or("")),
+                                    18,
+                                ));
+                                if ui.small_button("允许").clicked() {
+                                    self.approval_answer(&a.event_id, true);
+                                }
+                                if ui.small_button("拒绝").clicked() {
+                                    self.approval_answer(&a.event_id, false);
+                                }
                             });
                         }
-                        ui.label(egui::RichText::new("（在 web 端或原始会话中决定）").weak().small());
+                    }
+                    if has_local {
+                        for a in &self.core.view().pending_approvals {
+                            ui.label(ellipsis(
+                                &format!("{} {}", a.tool_name, a.reason.as_deref().unwrap_or("")),
+                                22,
+                            ));
+                        }
+                        if !has_remote {
+                            ui.label(egui::RichText::new("（会话级审批在 web 端决定）").weak().small());
+                        }
                     }
                 }
                 // 待提问（事件流 question/asked 实时入队）

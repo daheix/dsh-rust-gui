@@ -360,6 +360,44 @@ impl DshGatewayClient {
         self.call("workspace.create", serde_json::json!({ "name": name })).await
     }
 
+    /// 审批应答（HTTP unary）：outcome 为 allowed-once / rejected。
+    /// wire：POST /api/$events/result，args={clientId, eventId, outcome:{kind:"result", value}}。
+    ///
+    /// # Errors
+    /// 传输/网关错误。
+    pub async fn remote_event_result(
+        &self,
+        client_id: &str,
+        event_id: &str,
+        outcome_value: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        // $events/result 是 gateway-internal unary：POST typert envelope（method=端点名）
+        let req = serde_json::json!({
+            "type": "client-request",
+            "rpcId": format!("rpc-{}", uuid_like()),
+            "method": "$events/result",
+            "payload": { "args": {
+                "clientId": client_id,
+                "eventId": event_id,
+                "outcome": { "kind": "result", "value": outcome_value }
+            }}
+        });
+        let resp = self
+            .with_cookie(
+                self.http
+                    .post(format!("{}/api/$events/result", self.base_url)),
+            )
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| ClientError::Bridge(format!("{e:?}")))?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ClientError::Bridge(format!("{e:?}")))?;
+        Ok(v)
+    }
+
     /// workspace/archiveSession（归档会话）。
     ///
     /// # Errors
@@ -621,6 +659,87 @@ impl MuxStreamClient {
                                     // 非 mux 帧（如 server-response 错误）也交给回调观察
                                     on_frame(parsed);
                                 }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// $events mux 流（审批/提问等 server→client waterfall 事件）。
+    /// 首帧 `{type:"ready", clientId, host}` → `on_ready`；后续
+    /// `{type:"waterfall", event, eventId, agentId, request}` → `on_waterfall`。
+    ///
+    /// # Errors
+    /// 传输/握手错误。
+    pub async fn events_follow<F, G>(
+        &self,
+        mut on_ready: G,
+        mut on_waterfall: F,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ClientError>
+    where
+        F: FnMut(&str, &str, &str, &serde_json::Value) + Send,
+        G: FnMut(&str) + Send,
+    {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let req = self.handshake_request()?;
+        let (ws, resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| ClientError::Transport(format!("connect: {e}")))?;
+        if resp.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED {
+            return Err(ClientError::Auth);
+        }
+        let (mut tx, mut rx) = ws.split();
+        let stream_id = format!("s-ev-{}", uuid_like());
+        let open = MuxClientFrame::Open {
+            stream_id: stream_id.clone(),
+            endpoint: "$events".into(),
+            payload: dsh_protocol::RequestPayload {
+                args: serde_json::json!({}),
+            },
+        };
+        tx.send(Message::Text(
+            serde_json::to_string(&open).map_err(|e| ClientError::Protocol(e.to_string()))?,
+        ))
+        .await
+        .map_err(|e| ClientError::Transport(format!("send open: {e}")))?;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    let cancel = MuxClientFrame::Cancel { stream_id: stream_id.clone() };
+                    if let Ok(text) = serde_json::to_string(&cancel) {
+                        let _ = tx.send(Message::Text(text)).await;
+                    }
+                    return Ok(());
+                }
+                frame = rx.next() => {
+                    let Some(msg) = frame else { return Err(ClientError::Transport("mux closed".into())); };
+                    match msg.map_err(|e| ClientError::Transport(e.to_string()))? {
+                        Message::Text(text) => {
+                            let parsed: serde_json::Value = serde_json::from_str(&text)
+                                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+                            match parsed.get("type").and_then(serde_json::Value::as_str).unwrap_or("") {
+                                "ready" => {
+                                    if let Some(id) = parsed.get("clientId").and_then(serde_json::Value::as_str) {
+                                        on_ready(id);
+                                    }
+                                }
+                                "waterfall" => {
+                                    let event = parsed.get("event").and_then(serde_json::Value::as_str).unwrap_or("");
+                                    let event_id = parsed.get("eventId").and_then(serde_json::Value::as_str).unwrap_or("");
+                                    let agent_id = parsed.get("agentId").and_then(serde_json::Value::as_str).unwrap_or("");
+                                    let empty = serde_json::Value::Object(Default::default());
+                                    let request = parsed.get("request").unwrap_or(&empty);
+                                    if !event.is_empty() && !event_id.is_empty() {
+                                        on_waterfall(event, event_id, agent_id, request);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         _ => {}

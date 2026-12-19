@@ -35,6 +35,20 @@ pub enum AppEvent {
     ConnOk,
     /// workspace 树基线（mux workspace/follow 首帧）
     Workspaces(Vec<WorkspaceSummary>, Vec<String>, Vec<String>),
+    /// 远端审批请求（$events waterfall：approval/request）
+    ApprovalRequested(ApprovalPending),
+    /// 远端审批应答完成
+    ApprovalAnswered(String),
+    /// $events 流就绪（clientId 已取得）
+    EventsReady(String),
+}
+
+/// 远端待审批项（waterfall approval/request）。
+#[derive(Debug, Clone)]
+pub struct ApprovalPending {
+    pub event_id: String,
+    pub tool_name: String,
+    pub reason: Option<String>,
 }
 
 /// 工作区摘要（workspace/follow baseline 条目）。
